@@ -32,7 +32,8 @@ Confirm with the human, in one message: commit to test, test cases, devices
 ## 2. Record the environment
 
 Capture before testing, for the report's front matter:
-- OS and version, CPU architecture.
+- OS and version, CPU architecture. Under WSL 2, record the Linux distribution and the
+  Windows host version (for example `Ubuntu 24.04 (WSL 2 on Windows 11)`).
 - `git rev-parse HEAD` and `git status --short` (must be clean, or list local changes).
 - `go version`, and the Canopy version output (`canopy version`).
 - Browser name and version if the web UI is tested.
@@ -43,6 +44,10 @@ Capture before testing, for the report's front matter:
 Follow the build steps in the repository's `README.md` (or the request, if it gives
 them). Record the exact commands and whether they succeeded. A failed build is a
 `fail` for case `BUILD-01`; stop and report.
+
+If endpoint protection blocks the built binary (see "Test platforms" in
+`testing/README.md`), don't try to bypass it. Mark the cases on that platform
+`blocked` with the rule ID, and continue on another platform, such as Linux under WSL 2.
 
 ## 4. Execute test cases
 

@@ -33,4 +33,5 @@ automatically, read the file and follow it.
 - NEVER change device configuration without the human's explicit approval for that
   specific action, and only on lab devices.
 - NEVER edit files under `testing/results/` or `testing/devicedata/`; they're records.
-- Keep everything buildable on macOS and Windows (primary) and Linux. No CGo.
+- Keep everything buildable on macOS, Windows and Linux; all three are test platforms
+  (WSL 2 counts as Linux). No CGo.

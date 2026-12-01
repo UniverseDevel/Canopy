@@ -9,7 +9,7 @@ canopy_version: <output of `canopy version`, or "not built">
 date: YYYY-MM-DD
 tester: human+agent        # no names
 environment:
-  os: <macOS 15.x | Windows 11 24H2 | ...>
+  os: <macOS 15.x | Windows 11 24H2 | Ubuntu 24.04 (WSL 2 on Windows 11) | ...>
   arch: <arm64 | amd64>
   go: <go version>
   browser: <name version | n/a>

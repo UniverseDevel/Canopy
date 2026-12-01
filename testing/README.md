@@ -43,6 +43,23 @@ alongside a human tester. Everything moves between the two sides through this fo
 5. **Nothing silently skipped.** Every test case in scope ends as `pass`, `fail`,
    `blocked` or `skipped`, with a reason for the last two.
 
+## Test platforms
+
+Canopy is tested on macOS, Windows and Linux. Cases marked `[all-os]` in a plan run on
+all three; record each run as its own result.
+
+- **Linux via WSL 2.** A Windows work device can cover Linux with WSL 2: build the Linux
+  binary inside WSL and run it there. The web UI listens on `127.0.0.1`, and WSL's
+  localhost forwarding makes it reachable from the Windows browser; record the browser
+  in the report. WSL has its own `~/.ssh` (config, keys, agent), separate from Windows,
+  so jump-host cases use the WSL side. Report the OS as, for example,
+  `Ubuntu 24.04 (WSL 2 on Windows 11)`.
+- **Managed Windows devices.** Endpoint protection (for example Microsoft Defender ASR
+  rules that block rare or unsigned executables) may block a freshly built
+  `canopy.exe`. Don't work around or weaken that protection. Mark the affected Windows
+  cases `blocked`, quote the rule ID from the Defender event log, and run them on
+  another platform if you can.
+
 ## Sanitization
 
 Results leave the work environment, so they must contain nothing sensitive and nothing
