@@ -33,6 +33,10 @@ type Object struct {
 	Spec        map[string]any    `json:"spec,omitempty"`
 	Status      map[string]any    `json:"status,omitempty"`
 	Generation  int64             `json:"generation"`
+	// KubectlApplied: created or updated by client-side kubectl apply (it left
+	// its last-applied annotation), so likely kept in files that a later apply
+	// would restore.
+	KubectlApplied bool `json:"kubectlApplied,omitempty"`
 }
 
 // operatorGroup reports whether a group belongs to network-operator.
@@ -101,7 +105,10 @@ func (c *Client) AllObjects(ctx context.Context, ns string) (objs []Object, kind
 				Labels: u.GetLabels(), Annotations: u.GetAnnotations(), Generation: u.GetGeneration()}
 			o.Spec, _ = u.Object["spec"].(map[string]any)
 			o.Status, _ = u.Object["status"].(map[string]any)
-			delete(o.Annotations, "kubectl.kubernetes.io/last-applied-configuration")
+			if _, ok := o.Annotations["kubectl.kubernetes.io/last-applied-configuration"]; ok {
+				o.KubectlApplied = true
+				delete(o.Annotations, "kubectl.kubernetes.io/last-applied-configuration")
+			}
 			per[i] = append(per[i], o)
 		}
 	})

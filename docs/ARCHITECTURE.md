@@ -531,6 +531,13 @@ Canopy features:
     by BGP sessions carrying L2VPN EVPN, leaving out the sessions a border gateway
     marks fabric-external. VXLAN tunnels run between a segment's VTEPs within a
     domain, and between border gateways across domains.
+  - Controls (`internal/k8s/edit.go`, `/api/operator/object/*`): edit an object's
+    spec (replaced whole, guarded by the resourceVersion the editor started from),
+    set a field (admin state, as a merge patch), pause or resume (any operator
+    group), delete. Each is first a server-side dry run, which runs validation and
+    the operator's webhooks without storing anything, and returns the changed
+    fields; the UI applies only after a dry run of the same change passed. Objects
+    carrying kubectl's last-applied annotation are flagged as kept in files.
 
 #### Two connection modes
 
@@ -831,8 +838,10 @@ M1 is useful on its own: it already replaces most ad-hoc `gnmic` exploration.
   and iBGP EVPN in both Cisco AZs. Still to draw: BFD, static routes and IS-IS
   adjacencies (the operator reports no IS-IS neighbors), policies on sessions,
   ESI/vPC. Border gateways are modelled from `BorderGateway` but untested against
-  a live cluster until the operator's Cisco BGW support lands. Phases 2, 5 and 6
-  open; 6b needs host containers in the lab (now there).
+  a live cluster until the operator's Cisco BGW support lands. Phase 2 (controls) done
+  (2026-12-02): dry runs verified against the devlab cluster; applying changes is
+  up to the human (M8-CTL cases). Phases 5 and 6 open; 6b needs host containers in
+  the lab (now there).
 
 Earlier status (2026-11-12): M1 done. M2 partly done (`internal/models`): `github` sources
 versioned by tags (tarball, SR Linux, OpenConfig) or folders (Trees API plus raw files,

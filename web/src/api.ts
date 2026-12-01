@@ -234,6 +234,7 @@ export interface TopoResource {
   id: string; group: string; kind: string; namespace: string; name: string; category: string; device?: string; via?: string;
   ready: string; reason?: string; message?: string; paused: boolean; labels?: Record<string, string>; annotations?: Record<string, string>;
   spec?: Record<string, unknown>; status?: Record<string, unknown>; conditions?: Condition[]; refs?: TopoRef[]; refBy?: string[];
+  fromFiles?: boolean;
 }
 export interface TopoGraph {
   devices: TopoDevice[]; externals: TopoExternal[]; links: TopoLink[]; resources: TopoResource[];
@@ -241,9 +242,23 @@ export interface TopoGraph {
   sessions: TopoSession[]; segments: TopoSegment[];
 }
 
+// Editing one operator object (Topology controls).
+export interface ObjRef { group: string; kind: string; namespace: string; name: string }
+export interface EditResult { dryRun: boolean; resourceVersion?: string; spec?: Record<string, unknown>; specYaml?: string; changes: { path: string; old?: string; new?: string }[] }
+
 export const opApi = {
   topology: (options: OpOptions, namespace = "") =>
     call<{ context: string; graph: TopoGraph; time: string }>("POST", "/api/operator/topology", { options, namespace }),
+  objGet: (options: OpOptions, ref: ObjRef) =>
+    call<{ spec: string; resourceVersion: string }>("POST", "/api/operator/object/get", { options, ref }),
+  objUpdate: (options: OpOptions, ref: ObjRef, resourceVersion: string, spec: string, dryRun: boolean) =>
+    call<EditResult>("POST", "/api/operator/object/update", { options, ref, resourceVersion, spec, dryRun }),
+  objPatch: (options: OpOptions, ref: ObjRef, fields: Record<string, unknown>, dryRun: boolean) =>
+    call<EditResult>("POST", "/api/operator/object/patch", { options, ref, fields, dryRun }),
+  objDelete: (options: OpOptions, ref: ObjRef, dryRun: boolean) =>
+    call<{ deleted: boolean; dryRun: boolean }>("POST", "/api/operator/object/delete", { options, ref, dryRun }),
+  objPause: (options: OpOptions, ref: ObjRef, paused: boolean) =>
+    call<{ paused: boolean }>("POST", "/api/operator/object/pause", { options, ref, paused }),
   samples: (options: OpOptions, namespace: string, device: string, provider: string) =>
     call<{ dir: string; samples: Sample[] }>("POST", "/api/operator/samples", { options, namespace, device, provider }),
   apply: (options: OpOptions, namespace: string, device: string, yaml: string) =>

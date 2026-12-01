@@ -4,8 +4,8 @@
 // resources responsible for it. Read-only: the data is the cluster's (Device
 // status, Interface status and labels); no device is contacted.
 
-import { opApi, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
-import { append, clear, h, toast, type Child } from "./dom";
+import { EditResult, ObjRef, opApi, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
+import { append, clear, h, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
 import { stringify } from "./json";
@@ -839,7 +839,9 @@ export function topologyTab(ctx: TopoContext) {
     for (const id of d.resources) { const r = resById(id); if (r) (byCat.get(r.category) ?? byCat.set(r.category, []).get(r.category)!).push(r); }
     return [
       h("h3", {}, d.name, " ", readyTag(d.ready), d.paused ? tag("paused", "tag-warn") : null, isBgw(d) ? tag("BGW") : null),
-      h("div", { class: "row" }, h("button", { class: "small", title: "Select this Device in the cluster list and show its Resources tab", onclick: () => ctx.openDevice(d.namespace, d.name) }, "Open in Resources")),
+      h("div", { class: "row topo-controls" }, h("button", { class: "small", title: "Select this Device in the cluster list and show its Resources tab (Verify against the device is there)", onclick: () => ctx.openDevice(d.namespace, d.name) }, "Open in Resources"),
+        h("button", { class: "small", title: "Edit the Device's spec as YAML, dry run, then apply", onclick: () => editSpec(devRef(d), undefined, d.id) }, "Edit spec…"),
+        h("button", { class: "small", title: d.paused ? "Let the operator reconcile the Device again" : "Stop the operator from reconciling the Device and everything on it", onclick: () => pause(devRef(d), !d.paused) }, d.paused ? "Resume…" : "Pause…")),
       kv([["Namespace", d.namespace], ["Hostname", d.hostname ?? ""], ["Model", [d.manufacturer, d.model].filter(Boolean).join(" ")], ["Firmware", d.firmware ?? ""],
         ["Serial", d.serial ?? ""], ["Provider", d.provider ? shortProvider(d.provider) : ""], ["Address", d.address ?? ""], ["Phase", d.phase ?? ""],
         ["Ports", d.portSummary ?? `${d.ports.length}`],
@@ -885,6 +887,7 @@ export function topologyTab(ctx: TopoContext) {
       h("h3", {}, `${d.name} ${p.name}`, " ", f ? readyTag(f.ready, f.reason) : tag("unconfigured")),
       kv([["Device", goNode(d.id)], ["Type", p.type ?? ""], ["Speeds", p.speeds?.length ? p.speeds.map((x) => x + "G").join(", ") : ""],
         ["Transceiver", p.transceiver ?? ""], ["Reported by device", p.reported ? "yes" : "no (only configured)"]]),
+      res ? controlsFor(res) : null,
       f ? section("Configured by Interface " + f.name,
         kv([["Resource", goRes(f.id)], ["Type", f.type ?? ""], ["Admin state", f.adminState ?? ""],
           ["Operational", f.operational === "True" ? "up" : f.operational === "False" ? "down" : "unknown"],
@@ -1023,10 +1026,144 @@ export function topologyTab(ctx: TopoContext) {
     ];
   }
 
+  // ----- controls: every change goes through the operator's objects, is
+  // dry-run first (validation and the operator's webhooks, nothing stored), and
+  // shows what it changes before it is applied -----
+  const refOf = (r: TopoResource): ObjRef => ({ group: r.group, kind: r.kind, namespace: r.namespace, name: r.name });
+  const devRef = (d: TopoDevice): ObjRef => ({ group: "networking.metal.ironcore.dev", kind: "Device", namespace: d.namespace, name: d.name });
+  const refText = (x: ObjRef) => `${x.kind} ${x.name}`;
+
+  function changesTable(res: EditResult) {
+    if (!res.changes.length) return h("p", { class: "muted small" }, "No change: the spec stays as it is.");
+    return h("table", { class: "topo-table edit-changes" },
+      h("tr", {}, h("th", {}, "Field"), h("th", {}, "Now"), h("th", {}, "After")),
+      ...res.changes.map((c) => h("tr", {}, h("td", { class: "mono small" }, c.path),
+        h("td", { class: "mono small old" }, c.old ?? "—"), h("td", { class: "mono small new" }, c.new ?? h("span", { class: "muted" }, "removed")))));
+  }
+  const filesNote = (r?: TopoResource) => r?.fromFiles
+    ? h("p", { class: "small warn-box" }, "This object was applied with kubectl apply, so it is probably kept in files. The next apply of those files puts their version back; change the files too to keep this change.")
+    : null;
+  const pushNote = (dev?: string) => h("p", { class: "muted small" },
+    dev ? `When applied, the operator pushes the change to ${nodeName(dev)}.` : "When applied, the operator acts on the objects that use it.");
+
+  async function afterChange(text: string) {
+    toast(text, "ok");
+    await load();
+  }
+
+  // editSpec opens the spec as YAML. Apply is possible only after a dry run of
+  // exactly the text in the editor succeeded; the update carries the
+  // resourceVersion the editor started from.
+  async function editSpec(ref: ObjRef, r?: TopoResource, dev?: string) {
+    let cur: { spec: string; resourceVersion: string };
+    try { cur = await opApi.objGet(ctx.options(), ref); } catch (e) { toast(errText(e), "err"); return; }
+    const ta = h("textarea", { class: "code edit-yaml", spellcheck: "false", rows: 18 }) as HTMLTextAreaElement;
+    ta.value = cur.spec;
+    const out = h("div", { class: "edit-out" });
+    let checked = "";
+    const body = h("div", {}, filesNote(r), pushNote(dev),
+      h("p", { class: "muted small" }, "Edit the spec, then Dry run: the cluster validates it (the operator's webhooks included) and shows what would change, without storing anything. Apply is enabled once a dry run of this exact text passed."),
+      ta, out);
+    const applyBtn = () => body.closest(".modal")?.querySelector<HTMLButtonElement>('button[data-value="apply"]');
+    const sync = () => { const b = applyBtn(); if (b) b.disabled = ta.value !== checked; };
+    ta.addEventListener("input", sync);
+    const shown = modal(`Edit ${refText(ref)}`, body, [{ label: "Dry run", value: "dry" }, { label: "Apply", value: "apply", primary: true }], {
+      wide: true,
+      keepOpen: async (v) => {
+        clear(out);
+        try {
+          if (v === "dry") {
+            const res = await opApi.objUpdate(ctx.options(), ref, cur.resourceVersion, ta.value, true);
+            checked = ta.value;
+            append(out, h("p", { class: "small ok" }, `Dry run passed: ${res.changes.length} change${res.changes.length === 1 ? "" : "s"}.`), changesTable(res));
+            sync();
+            return true;
+          }
+          if (ta.value !== checked) { append(out, h("p", { class: "small err" }, "Run a dry run of this text first.")); return true; }
+          const res = await opApi.objUpdate(ctx.options(), ref, cur.resourceVersion, ta.value, false);
+          cur.resourceVersion = res.resourceVersion ?? cur.resourceVersion;
+          return false;
+        } catch (e) {
+          append(out, h("p", { class: "small err" }, errText(e)));
+          checked = "";
+          sync();
+          return true;
+        }
+      },
+    });
+    sync(); // the dialog is in the document now: Apply starts disabled
+    const done = await shown;
+    if (done === "apply") await afterChange(`${refText(ref)} updated`);
+  }
+
+  // setField changes one spec field (admin state): the dry run runs as the
+  // dialog opens, Apply sends the same patch.
+  async function setField(ref: ObjRef, fields: Record<string, unknown>, title: string, danger: boolean, r?: TopoResource, dev?: string) {
+    const out = h("div", { class: "edit-out" }, h("p", { class: "muted small" }, "Dry run…"));
+    const body = h("div", {}, filesNote(r), pushNote(dev), out);
+    let ok = false;
+    opApi.objPatch(ctx.options(), ref, fields, true)
+      .then((res) => { ok = true; clear(out); append(out, h("p", { class: "small ok" }, "Dry run passed."), changesTable(res)); })
+      .catch((e) => { clear(out); append(out, h("p", { class: "small err" }, errText(e))); });
+    const done = await modal(title, body, [{ label: "Apply", value: "apply", primary: !danger, danger }], {
+      keepOpen: async () => {
+        if (!ok) { append(out, h("p", { class: "small err" }, "The dry run hasn't passed.")); return true; }
+        try { await opApi.objPatch(ctx.options(), ref, fields, false); return false; }
+        catch (e) { append(out, h("p", { class: "small err" }, errText(e))); return true; }
+      },
+    });
+    if (done === "apply") await afterChange(`${refText(ref)}: ${Object.entries(fields).map(([k, v]) => `${k} ${v}`).join(", ")}`);
+  }
+
+  async function pause(ref: ObjRef, paused: boolean) {
+    const body = h("div", {}, h("p", { class: "small" }, paused
+      ? `The operator stops reconciling ${refText(ref)}: changes to it aren't pushed, and the device keeps what it has.`
+      : `The operator reconciles ${refText(ref)} again and pushes its spec.`));
+    const done = await modal(paused ? `Pause ${refText(ref)}` : `Resume ${refText(ref)}`, body, [{ label: paused ? "Pause" : "Resume", value: "go", primary: true }]);
+    if (done !== "go") return;
+    try { await opApi.objPause(ctx.options(), ref, paused); await afterChange(`${refText(ref)} ${paused ? "paused" : "resumed"}`); }
+    catch (e) { toast(errText(e), "err"); }
+  }
+
+  async function remove(ref: ObjRef, r?: TopoResource, dev?: string) {
+    const out = h("div", { class: "edit-out" }, h("p", { class: "muted small" }, "Dry run…"));
+    const users = r?.refBy ?? [];
+    const body = h("div", {},
+      h("p", { class: "small" }, `Deletes ${refText(ref)} from the cluster. ${dev ? `The operator then removes its configuration from ${nodeName(dev)}.` : ""}`),
+      users.length ? h("div", { class: "small warn-box" }, "Other objects refer to it and may stop working:", h("ul", {}, ...users.map((u) => h("li", {}, u.replace(/\/[^/]+\//, " "))))) : null,
+      filesNote(r), out);
+    let ok = false;
+    opApi.objDelete(ctx.options(), ref, true)
+      .then(() => { ok = true; clear(out); append(out, h("p", { class: "small ok" }, "Dry run passed: the cluster would delete it.")); })
+      .catch((e) => { clear(out); append(out, h("p", { class: "small err" }, errText(e))); });
+    const done = await modal(`Delete ${refText(ref)}`, body, [{ label: "Delete", value: "delete", danger: true }], {
+      keepOpen: async () => {
+        if (!ok) { append(out, h("p", { class: "small err" }, "The dry run hasn't passed.")); return true; }
+        try { await opApi.objDelete(ctx.options(), ref, false); return false; }
+        catch (e) { append(out, h("p", { class: "small err" }, errText(e))); return true; }
+      },
+    });
+    if (done === "delete") { sel = dev ? { t: "device", id: dev } : { t: "cluster" }; await afterChange(`${refText(ref)} deleted`); }
+  }
+
+  // controls for one object: what the operator lets you change on it
+  function controlsFor(r: TopoResource) {
+    const ref = refOf(r), dev = r.device;
+    const admin = typeof r.spec?.adminState === "string" ? (r.spec.adminState as string) : "";
+    return h("div", { class: "row topo-controls" },
+      h("button", { class: "small", title: "Edit the spec as YAML, dry run, then apply", onclick: () => editSpec(ref, r, dev) }, "Edit spec…"),
+      admin ? h("button", { class: "small" + (admin === "Up" ? " danger" : ""), title: "Change spec.adminState (dry run first)",
+        onclick: () => setField(ref, { adminState: admin === "Up" ? "Down" : "Up" }, `${refText(ref)}: admin ${admin === "Up" ? "Down" : "Up"}`, admin === "Up", r, dev) },
+        admin === "Up" ? "Admin down…" : "Admin up…") : null,
+      h("button", { class: "small", title: r.paused ? "Let the operator reconcile it again" : "Stop the operator from reconciling it", onclick: () => pause(ref, !r.paused) }, r.paused ? "Resume…" : "Pause…"),
+      h("button", { class: "small danger", title: "Delete it (dry run first)", onclick: () => remove(ref, r, dev) }, "Delete…"));
+  }
+
   function resView(r: TopoResource): Child[] {
     const d = r.device ? devById(r.device) : undefined;
     return [
       h("h3", {}, `${r.kind} ${r.name}`, " ", readyTag(r.ready, r.reason), r.paused ? tag("paused", "tag-warn") : null),
+      controlsFor(r),
       kv([["Group", r.group], ["Category", CAT_LABEL[r.category] ?? r.category], ["Namespace", r.namespace],
         ["Device", d ? goNode(d.id) : "—"], ["Attached via", r.via ? goRes(r.via) : ""],
         ["Not ready", r.ready !== "True" ? [r.reason, r.message].filter(Boolean).join(": ") : ""]]),

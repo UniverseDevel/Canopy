@@ -685,3 +685,13 @@ tr.muted td { color: var(--muted); }
 .ss-tag.st-unknown { background: #9aa1ad22; color: var(--muted); }
 .topo-sess.tun.multisite .line { stroke-dasharray: 10 4 2 4; stroke-width: 3.5; }
 .topo-sess.tun.multisite.st-up .line { stroke: #c0612b; }
+
+/* Topology controls and edit dialogs */
+.topo-controls { flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.edit-yaml { width: 100%; min-height: 18em; font: 12px var(--mono); resize: vertical; box-sizing: border-box; }
+.edit-out { margin-top: 8px; max-height: 40vh; overflow: auto; }
+.edit-changes td.old { color: var(--err); }
+.edit-changes td.new { color: var(--ok); }
+.edit-out .ok { color: var(--ok); }
+.warn-box { border-left: 3px solid #e0a03a; background: #e0a03a1a; padding: 6px 10px; border-radius: 4px; }
+.warn-box ul { margin: 4px 0 0 18px; padding: 0; }

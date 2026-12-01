@@ -186,7 +186,8 @@ type Resource struct {
 	Status      map[string]any    `json:"status,omitempty"`
 	Conditions  []Condition       `json:"conditions,omitempty"`
 	Refs        []Ref             `json:"refs,omitempty"`
-	RefBy       []string          `json:"refBy,omitempty"` // IDs of objects that refer to this one
+	RefBy       []string          `json:"refBy,omitempty"`     // IDs of objects that refer to this one
+	FromFiles   bool              `json:"fromFiles,omitempty"` // applied with kubectl apply (see k8s.Object.KubectlApplied)
 }
 
 // ResourceID is the ID of a non-Device object.
@@ -290,7 +291,8 @@ func (b *builder) addDevice(o *k8s.Object) {
 
 func newResource(o *k8s.Object) *Resource {
 	r := &Resource{ID: ResourceID(o.Kind, o.Namespace, o.Name), Group: o.Group, Kind: o.Kind, Namespace: o.Namespace, Name: o.Name,
-		Category: Category(o.Group, o.Kind), Labels: o.Labels, Annotations: o.Annotations, Spec: o.Spec, Status: o.Status, Conditions: conditions(o.Status), Paused: paused(o)}
+		Category: Category(o.Group, o.Kind), Labels: o.Labels, Annotations: o.Annotations, Spec: o.Spec, Status: o.Status, Conditions: conditions(o.Status), Paused: paused(o),
+		FromFiles: o.KubectlApplied}
 	r.Ready = condStatus(r.Conditions, "Ready")
 	for _, c := range r.Conditions {
 		if c.Type == "Ready" && c.Status != "True" {
