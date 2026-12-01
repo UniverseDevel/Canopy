@@ -49,6 +49,9 @@ type Client struct {
 	kindsMu sync.Mutex
 	kinds   []ResourceKind
 	kindsAt time.Time
+	// every operator group's kinds (AllKinds), guarded by kindsMu
+	allKinds   []GroupKind
+	allKindsAt time.Time
 }
 
 // Options select the kubeconfig and context.

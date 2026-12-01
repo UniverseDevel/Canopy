@@ -503,6 +503,21 @@ Canopy features:
   affect.
 - **Proxy insertion:** temporarily rewrite `spec.endpoint.address` to the proxy,
   and restore it afterwards, with a clear banner while active.
+- **Topology** (`internal/topology`): every object of every operator API group (core,
+  `nx.cisco.…`, `evpn.…`, `overlay.…`, `pool.…`) turned into one graph, read-only:
+  - Devices with their ports (`status.ports`) and logical interfaces; each port joined
+    to the `Interface` that configures it.
+  - Links: intended by the `interface-neighbor` label (or the `interface-neighbor-raw`
+    annotation for unmanaged peers), observed through the LLDP neighbors the operator
+    reports in `Interface.status.neighbors`, and judged verified, mismatch, missing,
+    unexpected or unknown (no LLDP data to judge). Unmanaged peers become external
+    nodes.
+  - Every other object placed on the Device it configures: by `spec.deviceRef`, or,
+    for objects without one (provider `*Config` objects), through the object that
+    refers to it. References come from the schema itself: every `…Ref`/`…Refs` field.
+  - Every kind has a category (interfaces, link, routing, overlay, policy, system,
+    provider, ipam, fabric); a test fails when the operator serves a kind that has
+    none.
 
 #### Two connection modes
 
@@ -603,6 +618,10 @@ NX-OS native `System/...`). Fixtures must use the same path style as the provide
     network-operator checkout, build, run). Listing needs only the cluster; verify
     connects to the Device on demand. Cluster settings live in `operator.json`
     in the config folder, the checkout choice in `operator-repo.json`.
+  - Topology tab: the cluster drawn as Devices, ports and links, grouped and
+    ranked by Device labels the user picks (site or AZ, role, border gateway);
+    clicking anything shows the objects behind it. It reloads every 10 seconds and
+    highlights what changed.
   - The two links between them are explicit: *Browse in Devices* opens a cluster
     Device's connection in the Devices workspace (tagged "cluster" while
     connected), and fixtures are built from snapshots taken there.
@@ -682,6 +701,7 @@ canopy/
     snapshot/            # store, diff
     proxy/               # transparent gRPC proxy, recorder
     k8s/                 # dynamic client, devices, secrets, pause
+    topology/            # operator objects as a graph: devices, ports, links, placement
     shadow/              # fake gNMI server control
     fixtures/            # txtar export
     web/                 # HTTP API, WebSocket, embedded assets
@@ -763,6 +783,7 @@ packages to `pkg/` deliberately.
 | M5 | **Operator integration** | Operator mode: Kubernetes inventory, QA verification workflow (expected vs actual per resource), pause and resume, shadow target dry run, txtar fixture export. Developed against the local QA lab |
 | M6 | **Recording proxy** | Transparent gRPC proxy with gNMI decoding and NX-API passthrough; proxy insertion workflow |
 | M7 | **Polish** | TUI front end, keychain, packaging, docs |
+| M8 | **Topology** | The operator's view of the network drawn: phase 1 Devices, ports, links (intent vs LLDP), every kind placed, click-to-config, live updates (read-only); phase 2 controls through the operator (admin state, pause, edit with dry run, delete, verify); phase 3 routing layer (BGP, IGPs, BFD, static routes, policies); phase 4 overlay layer (VRF, VLAN, EVPN, NVE, ESI/vPC, BGW, DCI); phase 5 comparison with the devices over gNMI; phase 6 packet traversal: (6a) a path trace computed hop by hop from the devices' tables (RIB/FIB, ARP/ND, MAC, EVPN; read-only gNMI, so usable on any network), animated on the drawing with the header stack at each hop (VXLAN encapsulation, BGW re-encapsulation) and every ECMP branch; (6b) in the lab only, host containers sending real traffic and per-link captures showing the frames that actually crossed each link, compared with 6a |
 
 M1 is useful on its own: it already replaces most ad-hoc `gnmic` exploration.
 
@@ -789,6 +810,10 @@ M1 is useful on its own: it already replaces most ad-hoc `gnmic` exploration.
   (`internal/netconf`), verified against SR Linux.
 - M5, M6: done.
 - M7: done: keychain, packaging, docs, and the TUI (`canopy tui`, `internal/tui`, tview).
+- M8: phase 1 done (2026-12-01), verified against the devlab fabric (two Cisco AZs
+  with border gateways and a DCI router, one Nokia AZ). Phases 2-6 open; phase 6 needs
+  the routing and overlay layers (3, 4), the fabric's BGP/EVPN config, and for 6b host
+  containers in the lab.
 
 Earlier status (2026-11-12): M1 done. M2 partly done (`internal/models`): `github` sources
 versioned by tags (tarball, SR Linux, OpenConfig) or folders (Trees API plus raw files,

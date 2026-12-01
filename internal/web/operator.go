@@ -10,6 +10,7 @@ import (
 	"github.com/UniverseDevel/Canopy/internal/fixtures"
 	"github.com/UniverseDevel/Canopy/internal/generate"
 	"github.com/UniverseDevel/Canopy/internal/k8s"
+	"github.com/UniverseDevel/Canopy/internal/topology"
 )
 
 // opReq is the common part of operator requests. Empty fields take the saved
@@ -128,6 +129,29 @@ func (s *Server) opResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, rs)
+}
+
+// opTopology returns the cluster's topology: every operator object, placed on
+// the Devices, ports and links it configures (read-only; no device is contacted).
+func (s *Server) opTopology(w http.ResponseWriter, r *http.Request) {
+	var req opReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, err, 0)
+		return
+	}
+	cl, err := s.svc.Operator(s.opts(req.Options))
+	if err != nil {
+		writeErr(w, err, 0)
+		return
+	}
+	objs, kinds, skipped, err := cl.AllObjects(r.Context(), req.Namespace)
+	if err != nil {
+		writeErr(w, err, 0)
+		return
+	}
+	g := topology.Build(objs, kinds)
+	g.Skipped = skipped
+	writeJSON(w, map[string]any{"context": cl.Context, "graph": g, "time": time.Now().UTC()})
 }
 
 func (s *Server) opPause(w http.ResponseWriter, r *http.Request) {

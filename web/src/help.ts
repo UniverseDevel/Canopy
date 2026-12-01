@@ -8,9 +8,9 @@
 
 import { append, clear, h, modal } from "./dom";
 
-export type Target = "tab:Data" | "tab:Snapshots" | "tab:Resources" | "tab:Fixtures" | "left:Schema" | "left:Capabilities" | "console";
+export type Target = "tab:Data" | "tab:Snapshots" | "tab:Resources" | "tab:Topology" | "tab:Fixtures" | "left:Schema" | "left:Capabilities" | "console";
 
-export type TopicId = "devices" | "connect" | "tls" | "jump" | "keychain" | "cluster" | "models" | "catalog" | "cache" | "netconf" | "tree" | "qualified" | "markedOnly" | "capabilities" | "read" | "dataView" | "command" | "configure" | "snapshots" | "operator" | "samples" | "verify" | "fixtures" | "fixtureRun" | "shadow" | "fixtureBuild" | "console";
+export type TopicId = "devices" | "connect" | "tls" | "jump" | "keychain" | "cluster" | "models" | "catalog" | "cache" | "netconf" | "tree" | "qualified" | "markedOnly" | "capabilities" | "read" | "dataView" | "command" | "configure" | "snapshots" | "operator" | "topology" | "samples" | "verify" | "fixtures" | "fixtureRun" | "shadow" | "fixtureBuild" | "console";
 
 interface Topic {
   title: string;
@@ -225,6 +225,23 @@ const T = {
     ],
     related: ["verify", "cluster", "fixtures"],
     go: { label: "Open Resources", target: "tab:Resources" },
+  },
+  topology: {
+    title: "Topology", group: "Compare and test",
+    body: [
+      "The Topology tab of the network-operator workspace draws the cluster: every Device with its ports, the links between them, and the neighbors that aren't Devices (a DCI router, a server). It reads only the cluster; no device is contacted.",
+      [
+        "Ports: the ones an Interface configures or a link uses; tick All ports for every port the device reports. Green is up, red down, grey admin down, amber an Interface the operator couldn't apply, hollow a port nothing configures.",
+        "Links come from the Interfaces: the `interface-neighbor` label (or the `interface-neighbor-raw` annotation for unmanaged peers) says which link is intended; the LLDP neighbors the operator reports say what is really cabled. Verified: both agree. Mismatch: LLDP sees something else. Missing: LLDP runs but sees nothing. Unexpected: seen but not intended. Unknown: intended, but there is no LLDP data (for example, the provider doesn't report neighbors).",
+        "Group by, Role and BGW name Device labels: groups become boxes (AZs, sites), roles become rows with spines on top, and BGW marks border gateways.",
+        "Click a device, port, link or neighbor to see the resources behind it: the Interface with its addresses and conditions, what refers to it, every object configuring the device by category, and each object's spec, status and references.",
+        "Overview lists every kind the operator serves, also those with no objects, grouped by what they configure, and the objects not attached to any Device (address pools, fabric intent).",
+        "Whatever is selected is highlighted in the drawing and everything else fades: a kind or an object lights up the Devices it configures and the ports it is or refers to (an LLDP object its interfaces), with their links. Choosing something in the side panel also moves and zooms the drawing to it. Click the empty background or Overview to clear it.",
+        "Live reloads every 10 seconds; added and changed elements flash and are listed under Recent changes. Drag to pan, scroll to zoom, Fit to see everything.",
+      ],
+    ],
+    related: ["cluster", "operator"],
+    go: { label: "Open Topology", target: "tab:Topology" },
   },
   samples: {
     title: "Samples", group: "Compare and test",

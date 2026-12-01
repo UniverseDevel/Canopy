@@ -1,0 +1,124 @@
+package k8s
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/UniverseDevel/Canopy/internal/apperr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+// GroupKind is one kind served by an operator API group: the core group
+// (networking.metal.ironcore.dev) or one of its sub-groups (nx.cisco..., evpn...,
+// overlay..., pool...).
+type GroupKind struct {
+	Group    string `json:"group"`
+	Version  string `json:"version"`
+	Kind     string `json:"kind"`
+	Resource string `json:"resource"` // plural
+}
+
+// Object is any operator object, reduced to what a reader needs.
+type Object struct {
+	Group       string            `json:"group"`
+	Kind        string            `json:"kind"`
+	Namespace   string            `json:"namespace"`
+	Name        string            `json:"name"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	Spec        map[string]any    `json:"spec,omitempty"`
+	Status      map[string]any    `json:"status,omitempty"`
+	Generation  int64             `json:"generation"`
+}
+
+// operatorGroup reports whether a group belongs to network-operator.
+func operatorGroup(g string) bool { return g == Group || strings.HasSuffix(g, "."+Group) }
+
+// AllKinds discovers the kinds of every operator API group, Device included
+// (cached like Kinds).
+func (c *Client) AllKinds() ([]GroupKind, error) {
+	c.kindsMu.Lock()
+	defer c.kindsMu.Unlock()
+	if c.allKinds != nil && time.Since(c.allKindsAt) < discoveryTTL {
+		return c.allKinds, nil
+	}
+	groups, err := c.disc.ServerGroups()
+	if err != nil {
+		return nil, k8sErr(err)
+	}
+	var out []GroupKind
+	for _, g := range groups.Groups {
+		if !operatorGroup(g.Name) {
+			continue
+		}
+		gv := g.Name + "/" + g.PreferredVersion.Version
+		rl, err := c.disc.ServerResourcesForGroupVersion(gv)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, k8sErr(err)
+		}
+		for _, r := range rl.APIResources {
+			if strings.Contains(r.Name, "/") || !r.Namespaced {
+				continue // subresources; cluster-scoped kinds have no place in a namespace
+			}
+			out = append(out, GroupKind{Group: g.Name, Version: g.PreferredVersion.Version, Kind: r.Kind, Resource: r.Name})
+		}
+	}
+	if len(out) == 0 {
+		return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "the cluster doesn't serve %s (is network-operator installed?)", Group)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Group+out[i].Kind < out[j].Group+out[j].Kind })
+	c.allKinds, c.allKindsAt = out, time.Now()
+	return out, nil
+}
+
+// AllObjects lists every object of every operator kind in a namespace (all
+// namespaces when ns is empty). Kinds that can't be listed for RBAC are skipped
+// and named in skipped.
+func (c *Client) AllObjects(ctx context.Context, ns string) (objs []Object, kinds []GroupKind, skipped []string, err error) {
+	kinds, err = c.AllKinds()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	per := make([][]Object, len(kinds))
+	errs := make([]error, len(kinds))
+	parallel(len(kinds), 12, func(i int) {
+		k := kinds[i]
+		l, err := c.dyn.Resource(schema.GroupVersionResource{Group: k.Group, Version: k.Version, Resource: k.Resource}).Namespace(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			errs[i] = err
+			return
+		}
+		for j := range l.Items {
+			u := &l.Items[j]
+			o := Object{Group: k.Group, Kind: k.Kind, Namespace: u.GetNamespace(), Name: u.GetName(),
+				Labels: u.GetLabels(), Annotations: u.GetAnnotations(), Generation: u.GetGeneration()}
+			o.Spec, _ = u.Object["spec"].(map[string]any)
+			o.Status, _ = u.Object["status"].(map[string]any)
+			delete(o.Annotations, "kubectl.kubernetes.io/last-applied-configuration")
+			per[i] = append(per[i], o)
+		}
+	})
+	failed := 0
+	var firstErr error
+	for i := range kinds {
+		objs = append(objs, per[i]...)
+		if errs[i] != nil {
+			failed++
+			skipped = append(skipped, kinds[i].Kind)
+			if firstErr == nil && !apierrors.IsForbidden(errs[i]) {
+				firstErr = errs[i]
+			}
+		}
+	}
+	if failed == len(kinds) && firstErr != nil {
+		return nil, nil, nil, k8sErr(firstErr)
+	}
+	return objs, kinds, skipped, nil
+}

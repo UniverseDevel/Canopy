@@ -201,7 +201,37 @@ export interface Verification {
   address?: string; jumps?: string[]; provider?: string; fixtureDir?: string; fixtureFile?: string; deviceInfo?: K8sDevice;
 }
 
+// Topology (internal/topology): the cluster's Devices, ports, links and every
+// operator object placed on what it configures.
+export interface TopoIface {
+  id: string; name: string; type?: string; adminState?: string; description?: string; mtu?: number; ipv4?: string[]; ipv6?: string[];
+  unnumbered?: string; memberOf?: string; ready: string; configured?: string; operational?: string; reason?: string; message?: string;
+  paused: boolean; referencedBy?: string[]; conditions?: Condition[];
+  neighbors?: { systemName?: string; chassisId?: string; portId?: string; validation?: string }[];
+}
+export interface TopoPort { name: string; type?: string; speeds?: number[]; transceiver?: string; reported: boolean; iface?: TopoIface }
+export interface TopoDevice {
+  id: string; namespace: string; name: string; labels?: Record<string, string>; provider?: string; address?: string; hostname?: string;
+  manufacturer?: string; model?: string; serial?: string; firmware?: string; phase?: string; ready: string; paused: boolean;
+  portSummary?: string; conditions?: Condition[]; ports: TopoPort[]; logical: TopoPort[]; resources: string[];
+}
+export interface TopoExternal { id: string; name: string; chassisId?: string; ports: string[] }
+export interface TopoEndpoint { node: string; port: string; iface?: string }
+export interface TopoLink { id: string; a: TopoEndpoint; b: TopoEndpoint; state: string; intended: boolean; observed: boolean; detail?: string; sources: string[] }
+export interface TopoRef { field: string; kind?: string; name: string; target?: string; resolved: boolean }
+export interface TopoResource {
+  id: string; group: string; kind: string; namespace: string; name: string; category: string; device?: string; via?: string;
+  ready: string; reason?: string; message?: string; paused: boolean; labels?: Record<string, string>; annotations?: Record<string, string>;
+  spec?: Record<string, unknown>; status?: Record<string, unknown>; conditions?: Condition[]; refs?: TopoRef[]; refBy?: string[];
+}
+export interface TopoGraph {
+  devices: TopoDevice[]; externals: TopoExternal[]; links: TopoLink[]; resources: TopoResource[];
+  kinds: { group: string; kind: string; category: string; count: number }[]; skipped?: string[];
+}
+
 export const opApi = {
+  topology: (options: OpOptions, namespace = "") =>
+    call<{ context: string; graph: TopoGraph; time: string }>("POST", "/api/operator/topology", { options, namespace }),
   samples: (options: OpOptions, namespace: string, device: string, provider: string) =>
     call<{ dir: string; samples: Sample[] }>("POST", "/api/operator/samples", { options, namespace, device, provider }),
   apply: (options: OpOptions, namespace: string, device: string, yaml: string) =>

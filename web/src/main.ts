@@ -7,6 +7,7 @@ import { help, openHelpIndex, setHelpNav, withHelp } from "./help";
 import { openCatalog } from "./catalog";
 import { openCacheDialog } from "./cachedlg";
 import { fixturesTab } from "./fixtures";
+import { topologyTab } from "./topology";
 import { $, append, clear, copyText, field, h, modal, secretInput, toast } from "./dom";
 import { Num, stringify } from "./json";
 import { VirtualList } from "./vlist";
@@ -147,7 +148,7 @@ const footer = h("footer", {});
 const consoleUI = auditConsole({ shell });
 
 const tabs = ["Data", "Snapshots"] as const; // Devices workspace, right pane
-const opTabs = ["Resources", "Fixtures"] as const; // network-operator workspace
+const opTabs = ["Resources", "Topology", "Fixtures"] as const; // network-operator workspace
 const fxTab = fixturesTab({
   device: () => {
     const d = selectedCluster();
@@ -159,11 +160,15 @@ const fxTab = fixturesTab({
 const opTab = operatorTab({
   device: () => { const d = selectedCluster(); return d?.k8s ? { ...d.k8s, connected: !!d.session, route: d.session ? (d.session.jumps?.length ? `via ${d.session.jumps.join(", ")}` : "directly") : undefined } : null; },
   session: async () => { const d = selectedCluster(); if (d && !d.session) await connectDevice(d, false); return d?.session ?? null; },
-  browse: async () => { const d = selectedCluster(); if (!d) return; if (!d.session) await connectDevice(d, false); if (d.session) { setWorkspace("devices"); await selectDevice(d); } },
+  browse: async () => { const d = selectedCluster(); if (d) await browseInDevices(d); },
   disconnect: async () => { const d = selectedCluster(); if (d) await disconnectDevice(d); },
   options: () => opOptions(),
   toFixture: (r) => { showTab("Fixtures"); fxTab.useResource(r); },
   deviceChanged: () => loadCluster(),
+});
+const topoTab = topologyTab({
+  options: () => opOptions(),
+  openDevice: (ns, name) => { const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name); if (d) { activeOpTab = "Resources"; selectCluster(d); showTab("Resources"); } else toast(`${ns}/${name} isn't in the cluster list; reload it`, "err"); },
 });
 const snaps = snapshotsTab({ session: () => S.session, paths: () => markedPaths(), type: () => typeSel.value });
 type Tab = typeof tabs[number] | typeof opTabs[number];
@@ -188,6 +193,7 @@ const tabBodies: Record<Tab, HTMLElement> = {
     cmdBox),
   Snapshots: h("div", { class: "tab-body" }, snaps.el),
   Resources: h("div", { class: "tab-body wide" }, opTab.el),
+  Topology: h("div", { class: "tab-body wide topo-tab" }, topoTab.el),
   Fixtures: h("div", { class: "tab-body wide" }, fxTab.el),
 };
 let activeTab: Tab = "Data";
@@ -204,6 +210,7 @@ function showTab(t: Tab) {
   for (const x of list) tabBodies[x].hidden = x !== t;
   if (t === "Snapshots") snaps.refresh();
   if (t === "Resources") opTab.refresh();
+  if (t === "Topology") topoTab.refresh();
   if (t === "Fixtures") fxTab.refresh();
 }
 
@@ -461,10 +468,19 @@ function clusterRow(d: Device) {
         h("span", { class: "tag " + (k.ready === "True" ? "tag-ok" : "tag-warn"), title: "Ready condition of the Device" }, k.ready === "True" ? "ready" : "not ready"),
         k.paused ? h("span", { class: "tag tag-warn" }, "paused") : null),
       h("div", { class: "muted small dev-sub", title: k.provider }, `${shortProvider(k.provider)} · ${d.target.address}`),
-      d.state === "err" && d.error ? h("div", { class: "err small dev-sub dev-err", title: d.error }, d.error) : null));
+      d.state === "err" && d.error ? h("div", { class: "err small dev-sub dev-err", title: d.error }, d.error) : null),
+    h("button", { class: "small icon dev-browse", title: "Open in the Devices workspace: schema, data, snapshots (connects if needed)", disabled: d.state === "busy",
+      onclick: (e: Event) => { e.stopPropagation(); browseInDevices(d); } }, "↗"));
   row.title = d.description ?? "";
   row.addEventListener("click", () => selectCluster(d));
   return row;
+}
+
+// browseInDevices opens a cluster Device in the Devices workspace, connecting
+// first when it isn't connected.
+async function browseInDevices(d: Device) {
+  if (!d.session) await connectDevice(d, false);
+  if (d.session) { setWorkspace("devices"); await selectDevice(d); }
 }
 
 let selectedClusterKey = store.get("cluster.selected");
@@ -474,7 +490,7 @@ function selectCluster(d: Device) {
   selectedClusterKey = d.key;
   store.set("cluster.selected", d.key);
   renderDevices();
-  if (activeOpTab === "Resources") opTab.refresh(); else fxTab.refresh();
+  if (activeOpTab === "Resources") opTab.refresh(); else if (activeOpTab === "Fixtures") fxTab.refresh();
 }
 
 // ---------- cluster (operator mode) ----------
