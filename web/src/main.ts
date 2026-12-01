@@ -1260,10 +1260,26 @@ function renderTreeRow(n: SNode, depth: number) {
   append(row, caret, cb, kindBadge(n), overlayMark(n), nodeName(n),
     n.keys?.length ? h("span", { class: "keys" }, `[${n.keys.join(" ")}]`) : null,
     n.type ? h("span", { class: "type" }, n.type.name) : null,
-    h("span", { class: "rw" }, n.config ? "rw" : "ro"));
+    nodeFlags(n));
   row.addEventListener("click", () => select(n.id));
   row.addEventListener("dblclick", () => n.hasChildren && toggle(n.id));
   return row;
+}
+
+// mandatoryText says why a node is mandatory, or "" when it isn't.
+function mandatoryText(n: SNode): string {
+  if (!n.mandatory) return "";
+  const why = n.minElements ? `min-elements ${n.minElements}` : n.kind === "container" ? "holds mandatory nodes" : "mandatory true";
+  return n.choice ? `${why}, when case ${n.choice} is chosen` : why;
+}
+
+// nodeFlags is the right-hand column of a tree row: mandatory, then rw/ro.
+// The mandatory slot keeps its width when empty, so rw/ro stay aligned.
+function nodeFlags(n: SNode) {
+  const why = mandatoryText(n);
+  return h("span", { class: "flags" },
+    h("span", { class: "mand" + (n.choice ? " cond" : ""), title: why ? `Mandatory: ${why}` : "" }, why ? (n.choice ? "mand?" : "mand") : ""),
+    h("span", { class: "rw", title: n.config ? "config: read-write" : "state: read-only" }, n.config ? "rw" : "ro"));
 }
 
 // nodeName shows the module where it changes from the parent (roots and
@@ -1279,7 +1295,7 @@ function renderSearchRow(n: SNode) {
   const cb = h("input", { type: "checkbox", title: "Mark this path", checked: isMarked(n) });
   cb.addEventListener("click", (e) => e.stopPropagation());
   cb.addEventListener("change", () => toggleNode(n, cb.checked));
-  append(row, h("div", {}, cb, kindBadge(n), h("span", { class: "name" }, n.name), h("span", { class: "muted small" }, ` ${n.module}`)),
+  append(row, h("div", {}, cb, kindBadge(n), h("span", { class: "name" }, n.name), h("span", { class: "muted small" }, ` ${n.module}`), nodeFlags(n)),
     h("div", { class: "spath" }, pathOf(n)));
   row.addEventListener("click", () => reveal(n.id));
   return row;
@@ -1370,7 +1386,7 @@ function showDetails(d: NodeDetail) {
   if (n.type?.patterns?.length) rows.push(["Pattern", n.type.patterns.join("\n")]);
   if (n.units) rows.push(["Units", n.units]);
   if (n.default?.length) rows.push(["Default", n.default.join(", ")]);
-  if (n.mandatory) rows.push(["Mandatory", "yes"]);
+  rows.push(["Mandatory", n.mandatory ? `yes (${mandatoryText(n)})` : "no"]);
   if (n.choice) rows.push(["Choice/case", n.choice]);
   if (n.hasChildren) rows.push(["Children", String(n.childCount)]);
   if (n.location) rows.push(["Defined at", n.location]);

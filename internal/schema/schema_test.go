@@ -131,3 +131,41 @@ func mustRead(t *testing.T, p string) []byte {
 	}
 	return b
 }
+
+func TestMandatory(t *testing.T) {
+	tr, err := Load([]string{"testdata/mandatory"}, LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		"/top/name":         true,  // mandatory true
+		"/top/note":         false, // optional leaf
+		"/top/inner":        true,  // non-presence container with a mandatory leaf
+		"/top":              true,  // ... and so is its parent
+		"/optional/a-value": true,  // mandatory, but only when its case is chosen
+		"/optional":         false, // the mandatory leaf is inside a choice
+		"/feature/level":    true,
+		"/feature":          false, // presence container
+		"/server":           true,  // min-elements 1
+		"/tag":              false,
+		"/status/uptime":    true, // state nodes keep their flag
+		"/status":           true,
+		"/acm/denied":       true,
+		"/acm":              false, // config container: a mandatory state leaf doesn't count
+	} {
+		n := tr.FindPath(path)
+		if n == nil {
+			t.Errorf("%s not found", path)
+			continue
+		}
+		if n.Mandatory != want {
+			t.Errorf("%s: mandatory = %v, want %v", path, n.Mandatory, want)
+		}
+	}
+	if s := tr.FindPath("/server"); s.MinElements != 1 {
+		t.Errorf("server min-elements = %d", s.MinElements)
+	}
+	if a := tr.FindPath("/optional/a-value"); a.Choice != "kind/a" {
+		t.Errorf("a-value choice = %q", a.Choice)
+	}
+}

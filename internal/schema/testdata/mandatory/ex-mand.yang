@@ -1,0 +1,71 @@
+module ex-mand {
+  yang-version 1.1;
+  namespace "urn:canopy:ex-mand";
+  prefix exm;
+
+  container top {
+    description "Holds a mandatory leaf, so it is mandatory itself.";
+    leaf name {
+      type string;
+      mandatory true;
+    }
+    leaf note {
+      type string;
+    }
+    container inner {
+      leaf id {
+        type uint32;
+        mandatory true;
+      }
+    }
+  }
+  container optional {
+    description "Only optional nodes, and a mandatory leaf inside a choice.";
+    leaf free {
+      type string;
+    }
+    choice kind {
+      case a {
+        leaf a-value {
+          type string;
+          mandatory true;
+        }
+      }
+    }
+  }
+  container feature {
+    presence "Enables the feature.";
+    leaf level {
+      type uint8;
+      mandatory true;
+    }
+  }
+  list server {
+    key "address";
+    min-elements 1;
+    leaf address {
+      type string;
+    }
+  }
+  leaf-list tag {
+    type string;
+  }
+  container acm {
+    description "Config container whose only mandatory leaf is state.";
+    leaf enabled {
+      type boolean;
+    }
+    leaf denied {
+      config false;
+      type uint32;
+      mandatory true;
+    }
+  }
+  container status {
+    config false;
+    leaf uptime {
+      type uint64;
+      mandatory true;
+    }
+  }
+}

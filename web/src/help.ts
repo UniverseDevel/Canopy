@@ -129,6 +129,7 @@ const T = {
     body: [
       "Every node the models define, whether or not the device has data for it. Search finds nodes by name or path.",
       "Tick a node to mark its path: marked paths are what the Data tab reads, what snapshots save, and what the command preview uses. Click a node to see its details in the middle: type, description, its path, Get this path, list Instances on the device, and Configure… for config nodes.",
+      "On the right of each node: `rw` is config (read-write), `ro` is state (read-only). `mand` marks a mandatory node: a leaf with `mandatory true`, a list or leaf-list with `min-elements` above 0, or a container (without presence) that holds a mandatory node. `mand?` is mandatory only when its choice case is chosen. Hover the marker, or see Mandatory in the details, for the reason.",
     ],
     related: ["qualified", "markedOnly", "read", "configure"],
     cli: "canopy tree --find NAME",

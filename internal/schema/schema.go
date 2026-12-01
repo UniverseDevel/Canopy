@@ -36,11 +36,16 @@ type Node struct {
 	Description string    `json:"description,omitempty"`
 	Units       string    `json:"units,omitempty"`
 	Default     []string  `json:"default,omitempty"`
-	Mandatory   bool      `json:"mandatory,omitempty"`
-	Presence    bool      `json:"presence,omitempty"`
-	Choice      string    `json:"choice,omitempty"` // "choice/case" when under a choice
-	Location    string    `json:"location,omitempty"`
-	Children    []int     `json:"-"`
+	// Mandatory follows RFC 7950 section 3 ("mandatory node"): a leaf with
+	// mandatory true, a list or leaf-list with min-elements > 0, or a
+	// non-presence container holding a mandatory node outside any choice. A node
+	// under a choice (Choice set) is mandatory only when its case is chosen.
+	Mandatory   bool   `json:"mandatory,omitempty"`
+	MinElements uint64 `json:"minElements,omitempty"`
+	Presence    bool   `json:"presence,omitempty"`
+	Choice      string `json:"choice,omitempty"` // "choice/case" when under a choice
+	Location    string `json:"location,omitempty"`
+	Children    []int  `json:"-"`
 }
 
 // TypeInfo describes a leaf's type.
@@ -328,6 +333,10 @@ func (t *Tree) add(e *yang.Entry, parent int, path, qpath, choice string) {
 	}
 	n.Default = e.DefaultValues()
 	n.Mandatory = e.Mandatory == yang.TSTrue
+	if e.ListAttr != nil && e.ListAttr.MinElements > 0 {
+		n.Mandatory = true
+		n.MinElements = e.ListAttr.MinElements
+	}
 	if e.Node != nil {
 		n.Location = yang.Source(e.Node)
 		if c, ok := e.Node.(*yang.Container); ok && c.Presence != nil {
@@ -369,6 +378,18 @@ func (t *Tree) add(e *yang.Entry, parent int, path, qpath, choice string) {
 	}
 	n.ChildCount = len(n.Children)
 	n.HasChildren = n.ChildCount > 0
+	// A non-presence container exists as soon as anything in it does, so it is
+	// mandatory when it holds a mandatory node that isn't inside a choice. A
+	// config container counts only config children: mandatory state leaves (such
+	// as counters) don't make it required when configuring.
+	if n.Kind == "container" && !n.Presence && !n.Mandatory {
+		for _, c := range n.Children {
+			if k := t.Nodes[c]; k.Mandatory && k.Choice == "" && (k.Config || !n.Config) {
+				n.Mandatory = true
+				break
+			}
+		}
+	}
 }
 
 func kindOf(e *yang.Entry) string {

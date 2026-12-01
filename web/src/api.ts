@@ -44,7 +44,7 @@ export interface SNode {
   id: number; parent: number; name: string; kind: string; module: string; prefix?: string;
   path: string; qpath: string; config: boolean; keys?: string[]; hasChildren: boolean;
   childCount: number; type?: TypeInfo; description?: string; units?: string; default?: string[];
-  mandatory?: boolean; presence?: boolean; choice?: string; location?: string; score?: number;
+  mandatory?: boolean; minElements?: number; presence?: boolean; choice?: string; location?: string; score?: number;
 }
 
 export interface SchemaSummary {
