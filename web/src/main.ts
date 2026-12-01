@@ -262,7 +262,23 @@ const centerPane = h("section", { class: "pane center" }, details);
 const rightPane = h("section", { class: "pane right" }, tabBar, ...tabs.map((t) => tabBodies[t]));
 const splitL = h("div", { class: "split", title: "Drag to resize" });
 const splitR = h("div", { class: "split", title: "Drag to resize" });
-const mainEl = h("main", {}, leftPane, splitL, centerPane, splitR, rightPane);
+// Covers the Devices workspace while a device connects or its view loads, so
+// the previous device's tree and data aren't mistaken for the new one's.
+const loadingText = h("div", { class: "loading-text" });
+const loadingOverlay = h("div", { class: "loading-overlay", hidden: true, role: "status", "aria-live": "polite" },
+  h("div", { class: "spinner" }), loadingText);
+let loadingDepth = 0;
+async function whileLoading<T>(text: string, fn: () => Promise<T>): Promise<T> {
+  loadingDepth++;
+  loadingText.textContent = text;
+  loadingOverlay.hidden = false;
+  try {
+    return await fn();
+  } finally {
+    if (--loadingDepth === 0) loadingOverlay.hidden = true;
+  }
+}
+const mainEl = h("main", {}, leftPane, splitL, centerPane, splitR, rightPane, loadingOverlay);
 const opMain = h("section", { class: "op-main" }, opTabBar, ...opTabs.map((t) => tabBodies[t]));
 const opLabel = h("div", { class: "muted small active-label" }, "NetOp");
 let clusterContext = "";
@@ -653,9 +669,10 @@ async function connectDevice(d: Device, show = true) {
   try {
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        const s = d.k8s
-          ? await opApi.connect(opOptions(), d.k8s.namespace, d.k8s.name, { acceptHostKeys: t.acceptHostKeys, saveHostKeys: t.saveHostKeys, passphrases: t.passphrases })
-          : await api.connect(t);
+        const call = () => d.k8s
+          ? opApi.connect(opOptions(), d.k8s.namespace, d.k8s.name, { acceptHostKeys: t.acceptHostKeys, saveHostKeys: t.saveHostKeys, passphrases: t.passphrases })
+          : api.connect(t);
+        const s = show ? await whileLoading(`Connecting to ${d.name}…`, call) : await call();
         d.session = s;
         d.state = "on";
         if (rememberAs && d.preset && t.password) {
@@ -1014,8 +1031,23 @@ async function modelsForSession(s: Session) {
 
 // ---------- sessions ----------
 
-// activate makes a session the active one, restoring its paths, result and models.
-async function activate(id: string) {
+// activate makes a session the active one, restoring its paths, result and
+// models. Activations run one at a time and only the latest request runs, so a
+// slow model load for one device can't land after (and over) the next device's;
+// the loading overlay stays up until the last one is done.
+let activateSeq = 0;
+let activating: Promise<void> = Promise.resolve();
+function activate(id: string): Promise<void> {
+  const seq = ++activateSeq;
+  const label = S.sessions.find((x) => x.id === id)?.label ?? "device";
+  return whileLoading(`Loading ${label}…`, () => {
+    const run = activating.then(() => (seq === activateSeq ? activateNow(id) : undefined));
+    activating = run.catch(() => {});
+    return run;
+  });
+}
+
+async function activateNow(id: string) {
   const s = S.sessions.find((x) => x.id === id);
   if (!s) return;
   if (S.session && S.session.id !== id) {
