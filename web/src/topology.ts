@@ -4,7 +4,7 @@
 // resources responsible for it. Read-only: the data is the cluster's (Device
 // status, Interface status and labels); no device is contacted.
 
-import { opApi, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource } from "./api";
+import { opApi, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
 import { append, clear, h, toast, type Child } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
@@ -43,9 +43,25 @@ const CAT_LABEL: Record<string, string> = {
   system: "System", provider: "Provider settings", ipam: "Address pools", fabric: "Fabric intent", other: "Other",
 };
 const CAT_ORDER = Object.keys(CAT_LABEL);
+const SESS_TEXT: Record<string, string> = {
+  up: "Up: every end that reports the session reports it established (BGP) or full (OSPF).",
+  down: "Down: an end reports the session, but not established or full.",
+  missing: "Missing: both ends' config intends it (OSPF on both ends of a link), neither reports it.",
+  partial: "Partial: only one Device configures the session; the other end is a Device without the matching peer.",
+  unknown: "Unknown: configured, but no state is reported (for example, the peer isn't managed).",
+};
+const TUN_TEXT: Record<string, string> = {
+  up: "Both VTEPs and their VNI config are ready.",
+  down: "A VTEP or the VNI config on one end isn't ready.",
+};
 
+type Layer = "physical" | "routing" | "overlay";
 type Sel = { t: "cluster" } | { t: "device"; id: string } | { t: "port"; dev: string; port: string } | { t: "link"; id: string }
-  | { t: "ext"; id: string } | { t: "res"; id: string } | { t: "kind"; kind: string };
+  | { t: "ext"; id: string } | { t: "res"; id: string } | { t: "kind"; kind: string }
+  | { t: "sess"; id: string } | { t: "seg"; id: string } | { t: "tun"; id: string };
+
+// a VXLAN tunnel between two VTEPs, for every segment both take part in
+interface Tunnel { id: string; a: string; b: string; vnis: number[]; state: string; kind: string }
 
 // geometry
 const PW = 38, PH = 16, PORT_W = 32, BOX_MIN = 170, BOX_H = 62, ROW_GAP = 120, COL_GAP = 90, GROUP_PAD = 24;
@@ -72,6 +88,14 @@ export function topologyTab(ctx: TopoContext) {
   const unusedChk = h("input", { type: "checkbox", checked: store.get("unused") === "1" });
   const ipChk = h("input", { type: "checkbox", checked: store.get("ips", "1") === "1" });
   const liveChk = h("input", { type: "checkbox", checked: store.get("live", "1") === "1" });
+  const layerSel = h("select", { title: "What to draw over the devices" },
+    h("option", { value: "physical" }, "Physical"), h("option", { value: "routing" }, "Routing"), h("option", { value: "overlay" }, "Overlay"));
+  layerSel.value = store.get("layer", "physical");
+  const vniSel = h("select", { title: "Which overlay segment (VNI) to draw" }, h("option", { value: "" }, "all VNIs"));
+  const vniLabel = h("label", { class: "small" }, "VNI ", vniSel);
+  const layer_ = () => layerSel.value as Layer;
+  layerSel.addEventListener("change", () => { store.set("layer", layerSel.value); draw(); renderSide(); });
+  vniSel.addEventListener("change", () => { store.set("vni", vniSel.value); draw(); });
   const status = h("span", { class: "muted small" });
   for (const [el, k] of [[groupKey, "groupKey"], [roleKey, "roleKey"], [bgwKey, "bgwKey"]] as const) {
     el.addEventListener("change", () => { store.set(k, el.value.trim()); fitted = false; draw(); });
@@ -81,6 +105,8 @@ export function topologyTab(ctx: TopoContext) {
   liveChk.addEventListener("change", () => { store.set("live", liveChk.checked ? "1" : "0"); schedule(); });
 
   const toolbar = h("div", { class: "row topo-toolbar" },
+    h("label", { class: "small", title: "Physical: ports and cabling. Routing: BGP sessions and OSPF adjacencies. Overlay: VTEPs, VXLAN tunnels and the ports carrying each VNI." }, "Layer ", layerSel),
+    vniLabel,
     h("label", { class: "small", title: "Device label that groups Devices into boxes (an AZ, site or pod). Empty: no groups." }, "Group by ", groupKey),
     h("label", { class: "small", title: "Device label with the role (spine, leaf, …): sets the rows, spines on top" }, "Role ", roleKey),
     h("label", { class: "small", title: "Device label marking border gateways (any value but \"false\")" }, "BGW ", bgwKey),
@@ -98,13 +124,33 @@ export function topologyTab(ctx: TopoContext) {
   svg.append(layer);
   const canvas = h("div", { class: "topo-canvas" });
   canvas.append(svg);
-  const legend = h("div", { class: "topo-legend small" },
-    ...["verified", "mismatch", "missing", "unexpected", "unknown"].map((st) => h("span", { title: LINK_TEXT[st] }, h("i", { class: "lk lk-" + st }), st)),
-    h("span", { title: "Interface operationally up" }, h("i", { class: "pt pt-up" }), "up"),
-    h("span", { title: "Interface operationally down" }, h("i", { class: "pt pt-down" }), "down"),
-    h("span", { title: "Admin state Down" }, h("i", { class: "pt pt-admin" }), "admin down"),
-    h("span", { title: "Configured by an Interface the operator couldn't apply or judge" }, h("i", { class: "pt pt-warn" }), "not ready"),
-    h("span", { title: "Reported by the device, no Interface configures it" }, h("i", { class: "pt pt-free" }), "unconfigured"));
+  const legend = h("div", { class: "topo-legend small" });
+  function renderLegend() {
+    clear(legend);
+    const ports = [
+      h("span", { title: "Interface operationally up" }, h("i", { class: "pt pt-up" }), "up"),
+      h("span", { title: "Interface operationally down" }, h("i", { class: "pt pt-down" }), "down"),
+      h("span", { title: "Admin state Down" }, h("i", { class: "pt pt-admin" }), "admin down"),
+      h("span", { title: "Configured by an Interface the operator couldn't apply or judge" }, h("i", { class: "pt pt-warn" }), "not ready"),
+      h("span", { title: "Reported by the device, no Interface configures it" }, h("i", { class: "pt pt-free" }), "unconfigured")];
+    switch (layer_()) {
+      case "physical":
+        append(legend, ...["verified", "mismatch", "missing", "unexpected", "unknown"].map((st) => h("span", { title: LINK_TEXT[st] }, h("i", { class: "lk lk-" + st }), st)), ...ports);
+        break;
+      case "routing":
+        append(legend, h("span", { title: "BGP session, between the devices' session addresses" }, h("i", { class: "ss bgp" }), "BGP"),
+          h("span", { title: "OSPF adjacency, over the physical link" }, h("i", { class: "ss ospf" }), "OSPF"),
+          ...["up", "down", "missing", "partial", "unknown"].map((st) => h("span", { title: SESS_TEXT[st] }, h("i", { class: "ss st-" + st }), st)),
+          h("span", { class: "muted", title: "RR: BGP route reflector. RP: holds a PIM rendezvous point address." }, "RR · RP on the device"));
+        break;
+      case "overlay":
+        append(legend, h("span", { title: "VXLAN tunnel between two VTEPs that share a VNI" }, h("i", { class: "ss tun" }), "VXLAN tunnel"),
+          ...["up", "down"].map((st) => h("span", { title: TUN_TEXT[st] }, h("i", { class: "ss st-" + st }), st)),
+          h("span", { title: "A port carrying a VLAN mapped to the VNI (access or trunk)" }, h("i", { class: "pt pt-carry" }), "carries the VNI"),
+          h("span", { title: "Border gateway: a BorderGateway object or the BGW label" }, h("i", { class: "pt pt-bgw" }), "border gateway"));
+        break;
+    }
+  }
   const empty = h("p", { class: "muted topo-empty" }, "Loading…");
 
   // ----- side panel -----
@@ -189,6 +235,12 @@ export function topologyTab(ctx: TopoContext) {
       groupKey.value = guess;
     }
     if (!store.get("bgwKey") && !bgwKey.value) bgwKey.value = [...keys].find((k) => /(^|\/)bgw$/.test(k)) ?? "";
+    // segments offered in the VNI picker
+    const want = vniSel.value || store.get("vni");
+    clear(vniSel);
+    vniSel.append(h("option", { value: "" }, `all VNIs (${graph.segments.length})`),
+      ...graph.segments.map((sg) => h("option", { value: sg.id }, `${sg.vni} ${sg.type}${sg.vrf ? " " + sg.vrf : ""}`)));
+    vniSel.value = graph.segments.some((sg) => sg.id === want) ? want : "";
   }
 
   // fingerprints of every element, to show what changed between loads
@@ -203,6 +255,8 @@ export function topologyTab(ctx: TopoContext) {
       }
     }
     for (const l of g.links) m.set("link:" + l.id, l.state);
+    for (const x of g.sessions) m.set("sess:" + x.id, JSON.stringify([x.state, x.a.state, x.b.state]));
+    for (const x of g.segments) m.set("seg:" + x.id, JSON.stringify(x.members.map((mm) => [mm.device, mm.ready, mm.ports])));
     for (const r of g.resources) m.set("res:" + r.id, JSON.stringify([r.spec, r.ready, r.paused]));
     return m;
   }
@@ -212,6 +266,8 @@ export function topologyTab(ctx: TopoContext) {
     if (t === "dev") return `Device ${rest}`;
     if (t === "port") { const [d, p] = rest.split("|"); return `${d.split("/")[1]} ${p}`; }
     if (t === "link") { const l = g.links.find((x) => x.id === rest); return l ? `link ${epText(l.a)} — ${epText(l.b)}${l.state ? ": " + l.state : ""}` : "link"; }
+    if (t === "sess") { const x = g.sessions.find((y) => y.id === rest); return x ? `${x.proto.toUpperCase()} ${nodeName(x.a.node)} — ${nodeName(x.b.node)}: ${x.state}` : "session"; }
+    if (t === "seg") return `VNI ${rest.replace("vni:", "")}`;
     return rest.replace(/\/[^/]+\//, " ");
   }
 
@@ -237,15 +293,43 @@ export function topologyTab(ctx: TopoContext) {
   // ----- layout and drawing -----
   const label = (d: TopoDevice, key: string) => (key ? d.labels?.[key] ?? "" : "");
   const roleRank = (r: string) => { const i = ROLE_ORDER.indexOf(r.toLowerCase()); return i >= 0 ? i : r ? 50 : 60; };
-  const isBgw = (d: TopoDevice) => { const v = label(d, bgwKey.value.trim()); return !!v && v !== "false"; };
+  const isBgw = (d: TopoDevice) => { if (d.overlay?.bgw) return true; const v = label(d, bgwKey.value.trim()); return !!v && v !== "false"; };
+  // segments drawn in the overlay layer
+  const shownSegs = (g: TopoGraph) => g.segments.filter((sg) => !vniSel.value || sg.id === vniSel.value);
+  // the ports carrying a shown segment's VLAN: "device|port"
+  function carryPorts(g: TopoGraph): Set<string> {
+    const out = new Set<string>();
+    for (const sg of shownSegs(g)) for (const m of sg.members) for (const p of m.ports ?? []) out.add(m.device + "|" + p);
+    return out;
+  }
+  // tunnels: one per VTEP pair, with every shown VNI both carry. The server
+  // decides which pairs have one (within an EVPN domain, or between border
+  // gateways); this merges them across VNIs.
+  function tunnels(g: TopoGraph, segs = shownSegs(g)): Tunnel[] {
+    const by = new Map<string, Tunnel>();
+    for (const sg of segs) {
+      for (const x of sg.tunnels) {
+        const id = x.a + "--" + x.b;
+        const t = by.get(id) ?? by.set(id, { id, a: x.a, b: x.b, vnis: [], state: "up", kind: x.kind }).get(id)!;
+        t.vnis.push(sg.vni);
+        if (!x.ready) t.state = "down";
+      }
+    }
+    return [...by.values()];
+  }
   const shown = (p: TopoPort, linked: Set<string>, d: TopoDevice) => unusedChk.checked || !!p.iface || linked.has(d.id + "|" + p.name);
 
   function draw() {
     clear(layer);
     hl = computeHL();
     svg.classList.toggle("dim", !!hl);
+    const lay = layer_();
+    svg.dataset.layer = lay;
+    vniLabel.hidden = lay !== "overlay";
+    renderLegend();
     if (!graph) return;
     const g = graph;
+    carrying = lay === "overlay" ? carryPorts(g) : new Set();
     empty.hidden = g.devices.length > 0;
     canvas.hidden = g.devices.length === 0;
     if (!g.devices.length) { empty.textContent = "No Devices in this cluster."; return; }
@@ -355,8 +439,7 @@ export function topologyTab(ctx: TopoContext) {
         s("circle", { class: "topo-ready " + (d.ready === "True" ? "ok" : d.ready === "False" ? "err" : "unk"), cx: p.x + 12, cy: p.y + 18, r: 4 }),
         s("text", { class: "topo-name", x: p.x + 22, y: p.y + 22 }, d.name + (d.paused ? " ⏸" : "")),
         s("text", { class: "topo-sub", x: p.x + 12, y: p.y + 38 }, [bgw ? "BGW" : label(d, rk), d.model || shortProvider(d.provider ?? "")].filter(Boolean).join(" · ")),
-        s("text", { class: "topo-sub", x: p.x + 12, y: p.y + 52 },
-          clip(d.logical.map((l) => l.name + (l.iface?.ipv4?.[0] ? " " + l.iface.ipv4[0] : "")).join("  ") || hiddenPorts(d, linkedPorts), Math.floor((p.w - 20) / 6))));
+        s("text", { class: "topo-sub" + (lay === "physical" ? "" : " layer-sub"), x: p.x + 12, y: p.y + 52 }, clip(subLine(d, linkedPorts), Math.floor((p.w - 20) / 6))));
       // ports, split by edge
       const ports = d.ports.filter((pt) => shown(pt, linkedPorts, d));
       const top = ports.filter((pt) => portEdge.get(d.id + "|" + pt.name) === "top");
@@ -387,23 +470,117 @@ export function topologyTab(ctx: TopoContext) {
       layer.append(gEl);
     }
 
-    // links, under the devices
-    const linkLayer = s("g", { class: "topo-links" });
+    // links, under the devices; faint under the routing and overlay layers
+    const linkLayer = s("g", { class: "topo-links" + (lay === "physical" ? "" : " faint") });
+    const linkPath = new Map<string, string>();
     for (const l of g.links) {
       const a = endPoint(l.a, pos, portPos), b = endPoint(l.b, pos, portPos);
       if (!a || !b) continue;
       const dy = Math.max(40, Math.abs(b.y - a.y) / 2);
       const ay = a.top ? -1 : 1, by = b.top ? -1 : 1;
       const d = `M${a.x},${a.y} C${a.x},${a.y + ay * dy} ${b.x},${b.y + by * dy} ${b.x},${b.y}`;
+      linkPath.set(l.id, d);
       const gEl = s("g", { class: "topo-link lk-" + l.state + (isSel("link", l.id) ? " sel" : "") + hlClass("links", l.id) + (isNew("link:" + l.id) ? " chg" : "") });
       gEl.addEventListener("click", clicked(() => select({ t: "link", id: l.id })));
       gEl.append(s("title", {}, `${epText(l.a)} — ${epText(l.b)}\n${LINK_TEXT[l.state] ?? l.state}${l.detail ? "\n" + l.detail : ""}`),
         s("path", { class: "hit", d }), s("path", { class: "line", d }));
       linkLayer.append(gEl);
     }
-    layer.prepend(linkLayer);
+    // the layer on top of the links, still under the devices
+    const over = s("g", { class: "topo-over" });
+    if (lay === "routing") drawRouting(g, pos, linkPath, over);
+    if (lay === "overlay") drawOverlay(g, pos, over);
+    layer.prepend(linkLayer, over);
     if (!fitted) fit();
   }
+
+  // the third line of a device box: what the layer is about
+  function subLine(d: TopoDevice, linked: Set<string>) {
+    switch (layer_()) {
+      case "routing": {
+        const r = d.routing;
+        if (!r) return "no routing objects";
+        return [r.asn ? "AS " + r.asn : "", r.rr ? "RR" : "", r.rp?.length ? "RP" : "", r.ospf?.length ? "OSPF" : "", r.isis?.length ? "IS-IS" : "", r.pim ? "PIM" : "",
+          r.routerId ? "id " + r.routerId : ""].filter(Boolean).join(" · ");
+      }
+      case "overlay": {
+        const o = d.overlay;
+        if (!o) return "no VTEP";
+        const vnis = graph?.segments.filter((sg) => sg.members.some((m) => m.device === d.id)).map((sg) => sg.vni) ?? [];
+        return [o.vtep ? "VTEP " + o.vtep : "", o.bgw ? `BGW site ${o.bgw.multisiteId ?? "?"}` : "", vnis.length ? "VNI " + vnis.join(",") : ""].filter(Boolean).join(" · ");
+      }
+      default:
+        return d.logical.map((l) => l.name + (l.iface?.ipv4?.[0] ? " " + l.iface.ipv4[0] : "")).join("  ") || hiddenPorts(d, linked);
+    }
+  }
+
+  // arcs between device boxes: each end gets its own slot along the box edge,
+  // so several sessions from one device don't start at one point
+  function arcs<T extends { id: string; a: string; b: string }>(items: T[], pos: Map<string, Placed>) {
+    const ends = new Map<string, { key: string; other: number }[]>();
+    for (const it of items) {
+      const pa = pos.get(it.a), pb = pos.get(it.b);
+      if (!pa || !pb) continue;
+      (ends.get(it.a) ?? ends.set(it.a, []).get(it.a)!).push({ key: it.id, other: pb.x + pb.w / 2 });
+      (ends.get(it.b) ?? ends.set(it.b, []).get(it.b)!).push({ key: it.id, other: pa.x + pa.w / 2 });
+    }
+    const slot = (node: string, key: string) => {
+      const es = ends.get(node)!.sort((x, y) => x.other - y.other);
+      const i = es.findIndex((e) => e.key === key), p = pos.get(node)!;
+      return p.x + p.w * (0.15 + 0.7 * (i + 0.5) / es.length);
+    };
+    const out = new Map<string, string>();
+    for (const it of items) {
+      const pa = pos.get(it.a), pb = pos.get(it.b);
+      if (!pa || !pb) continue;
+      const xa = slot(it.a, it.id), xb = slot(it.b, it.id);
+      if (Math.abs(pa.y - pb.y) < 1) {
+        // same row: over the top
+        const lift = 70 + Math.abs(xa - xb) * 0.15;
+        out.set(it.id, `M${xa},${pa.y} C${xa},${pa.y - lift} ${xb},${pb.y - lift} ${xb},${pb.y}`);
+      } else {
+        const [hi, lo, xh, xl] = pa.y < pb.y ? [pa, pb, xa, xb] : [pb, pa, xb, xa];
+        const y1 = hi.y + hi.h, y2 = lo.y, dy = (y2 - y1) / 2;
+        out.set(it.id, `M${xh},${y1} C${xh},${y1 + dy} ${xl},${y2 - dy} ${xl},${y2}`);
+      }
+    }
+    return out;
+  }
+
+  function drawRouting(g: TopoGraph, pos: Map<string, Placed>, linkPath: Map<string, string>, into: SVGGElement) {
+    // OSPF adjacencies run over their link
+    for (const x of g.sessions.filter((y) => y.proto !== "bgp")) {
+      const d = x.link ? linkPath.get(x.link) : undefined;
+      if (!d) continue;
+      into.append(sessEl(x, d));
+    }
+    const bgp = g.sessions.filter((y) => y.proto === "bgp");
+    const paths = arcs(bgp.map((x) => ({ id: x.id, a: x.a.node, b: x.b.node })), pos);
+    for (const x of bgp) { const d = paths.get(x.id); if (d) into.append(sessEl(x, d)); }
+  }
+
+  function sessEl(x: TopoSession, d: string) {
+    const gEl = s("g", { class: `topo-sess ${x.proto} st-${x.state}` + (isSel("sess", x.id) ? " sel" : "") + hlClass("sess", x.id) + (isNew("sess:" + x.id) ? " chg" : "") });
+    gEl.addEventListener("click", clicked(() => select({ t: "sess", id: x.id })));
+    gEl.append(s("title", {}, `${x.proto.toUpperCase()} ${sessEnd(x.a)} — ${sessEnd(x.b)}\n${SESS_TEXT[x.state] ?? x.state}${x.info?.length ? "\n" + x.info.join(", ") : ""}${x.detail ? "\n" + x.detail : ""}`),
+      s("path", { class: "hit", d }), s("path", { class: "line", d }));
+    return gEl;
+  }
+
+  function drawOverlay(g: TopoGraph, pos: Map<string, Placed>, into: SVGGElement) {
+    const ts = tunnels(g);
+    const paths = arcs(ts, pos);
+    for (const t of ts) {
+      const d = paths.get(t.id);
+      if (!d) continue;
+      const gEl = s("g", { class: `topo-sess tun ${t.kind} st-${t.state}` + (isSel("tun", t.id) ? " sel" : "") + hlClass("sess", t.id) });
+      gEl.addEventListener("click", clicked(() => select({ t: "tun", id: t.id })));
+      gEl.append(s("title", {}, `${t.kind === "multisite" ? "Multi-site VXLAN (border gateways)" : "VXLAN"} ${nodeName(t.a)} — ${nodeName(t.b)}\nVNI ${t.vnis.join(", ")}\n${TUN_TEXT[t.state]}`),
+        s("path", { class: "hit", d }), s("path", { class: "line", d }));
+      into.append(gEl);
+    }
+  }
+  let carrying = new Set<string>();
 
   function hiddenPorts(d: TopoDevice, linked: Set<string>) {
     const n = d.ports.filter((p) => !shown(p, linked, d)).length;
@@ -414,7 +591,7 @@ export function topologyTab(ctx: TopoContext) {
     const f = p.iface;
     const st = !f ? "free" : f.adminState === "Down" ? "admin" : f.operational === "True" ? "up" : f.operational === "False" ? "down" : "warn";
     const key = `port:${d.id}|${p.name}`;
-    const gEl = s("g", { class: "topo-port pt-" + st + (isSel("port", d.id + "|" + p.name) ? " sel" : "") + hlClass("ports", d.id + "|" + p.name) + (isNew(key) ? " chg" : "") });
+    const gEl = s("g", { class: "topo-port pt-" + st + (carrying.has(d.id + "|" + p.name) ? " carry" : "") + (isSel("port", d.id + "|" + p.name) ? " sel" : "") + hlClass("ports", d.id + "|" + p.name) + (isNew(key) ? " chg" : "") });
     gEl.addEventListener("click", clicked(() => select({ t: "port", dev: d.id, port: p.name })));
     const short = p.name.replace(/^(ethernet-?|eth|Ethernet)/i, "");
     // the port's name inside it; its address outside, away from the box
@@ -460,9 +637,10 @@ export function topologyTab(ctx: TopoContext) {
   const nodeName = (id: string) => id.startsWith("ext:") ? id.slice(4) : id.split("/")[1] ?? id;
   const epText = (e: { node: string; port: string }) => `${nodeName(e.node)} ${e.port}`;
   const linksOf = (node: string, port?: string) => graph?.links.filter((l) => (l.a.node === node && (!port || l.a.port === port)) || (l.b.node === node && (!port || l.b.port === port))) ?? [];
+  const sessEnd = (e: TopoSession["a"]) => `${nodeName(e.node)}${e.port ? " " + e.port : ""}${e.address ? " " + e.address : ""}`;
   function isSel(t: string, id: string) {
     if (sel.t !== t) return false;
-    if (sel.t === "device" || sel.t === "link" || sel.t === "ext") return sel.id === id;
+    if (sel.t === "device" || sel.t === "link" || sel.t === "ext" || sel.t === "sess" || sel.t === "seg" || sel.t === "tun") return sel.id === id;
     if (sel.t === "port") return sel.dev + "|" + sel.port === id;
     return false;
   }
@@ -477,13 +655,42 @@ export function topologyTab(ctx: TopoContext) {
   }
 
   // ----- highlight: what the selection is, or configures, in the drawing -----
-  interface HL { nodes: Set<string>; ports: Set<string>; links: Set<string> }
+  interface HL { nodes: Set<string>; ports: Set<string>; links: Set<string>; sess: Set<string> }
   let hl: HL | null = null;
 
   function computeHL(): HL | null {
     if (!graph || sel.t === "cluster") return null;
     const g = graph;
-    const out: HL = { nodes: new Set(), ports: new Set(), links: new Set() };
+    const out: HL = { nodes: new Set(), ports: new Set(), links: new Set(), sess: new Set() };
+    // routing and overlay selections light up their own elements only
+    switch (sel.t) {
+      case "sess": {
+        const x = g.sessions.find((y) => y.id === (sel as { id: string }).id);
+        if (!x) return out;
+        out.sess.add(x.id); out.nodes.add(x.a.node); out.nodes.add(x.b.node);
+        if (x.link) out.links.add(x.link);
+        if (x.a.port) out.ports.add(x.a.node + "|" + x.a.port);
+        if (x.b.port) out.ports.add(x.b.node + "|" + x.b.port);
+        return out;
+      }
+      case "seg": {
+        const sg = g.segments.find((y) => y.id === (sel as { id: string }).id);
+        if (!sg) return out;
+        for (const m of sg.members) { out.nodes.add(m.device); for (const p of m.ports ?? []) out.ports.add(m.device + "|" + p); }
+        for (const t of tunnels(g, [sg])) out.sess.add(t.id);
+        return out;
+      }
+      case "tun": {
+        const [a, b] = (sel as { id: string }).id.split("--");
+        out.sess.add((sel as { id: string }).id); out.nodes.add(a); out.nodes.add(b);
+        return out;
+      }
+      case "device":
+        out.nodes.add(sel.id);
+        for (const x of g.sessions) if (x.a.node === sel.id || x.b.node === sel.id) out.sess.add(x.id);
+        for (const t of tunnels(g)) if (t.a === sel.id || t.b === sel.id) out.sess.add(t.id);
+        break;
+    }
     const ifacePort = new Map<string, string>(); // Interface resource ID -> "device|port"
     for (const d of g.devices) for (const p of [...d.ports, ...d.logical]) if (p.iface) ifacePort.set(p.iface.id, d.id + "|" + p.name);
     const addPort = (key: string) => { out.ports.add(key); out.nodes.add(key.slice(0, key.lastIndexOf("|"))); };
@@ -522,13 +729,13 @@ export function topologyTab(ctx: TopoContext) {
     }
     return out;
   }
-  const hlClass = (set: "nodes" | "ports" | "links", key: string) => (hl?.[set].has(key) ? " hl" : "");
+  const hlClass = (set: "nodes" | "ports" | "links" | "sess", key: string) => (hl?.[set].has(key) ? " hl" : "");
 
   // focusHL brings the highlighted elements into view: it moves the drawing to
   // them, zooms out when they don't fit and zooms in (up to 1:1) when they are
   // too small to read
   function focusHL() {
-    const els = [...layer.querySelectorAll<SVGGraphicsElement>(".topo-dev.hl, .topo-link.hl")];
+    const els = [...layer.querySelectorAll<SVGGraphicsElement>(".topo-dev.hl, .topo-link.hl, .topo-sess.hl")];
     if (!els.length) return;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const e of els) { const b = e.getBBox(); x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.width); y1 = Math.max(y1, b.y + b.height); }
@@ -580,6 +787,9 @@ export function topologyTab(ctx: TopoContext) {
       case "ext": { const e = g.externals.find((x) => x.id === (sel as { id: string }).id); if (e) append(side, ...extView(e)); break; }
       case "res": { const r = resById(sel.id); if (r) append(side, ...resView(r)); break; }
       case "kind": append(side, ...kindView(g, sel.kind)); break;
+      case "sess": { const x = g.sessions.find((y) => y.id === (sel as { id: string }).id); if (x) append(side, ...sessView(x)); break; }
+      case "seg": { const x = g.segments.find((y) => y.id === (sel as { id: string }).id); if (x) append(side, ...segView(x)); break; }
+      case "tun": { const x = tunnels(g, g.segments).find((y) => y.id === (sel as { id: string }).id); if (x) append(side, ...tunView(x)); break; }
     }
     if (!side.childElementCount) append(side, ...overview(g));
     renderChanges();
@@ -605,6 +815,7 @@ export function topologyTab(ctx: TopoContext) {
         ["Links", h("span", {}, ...[...states].map(([st, n]) => h("span", { class: "tag lk-tag lk-" + st, title: LINK_TEXT[st] }, `${n} ${st}`)))],
         ["Resources", String(g.resources.length)]]),
       g.skipped?.length ? h("p", { class: "err small" }, "Not allowed to list: " + g.skipped.join(", ")) : null,
+      ...routingSummary(g), ...overlaySummary(g),
       section("Every kind the operator serves",
         h("p", { class: "muted small" }, "Grouped by what they configure. Click a kind to list its objects; kinds with none are greyed out."),
         ...CAT_ORDER.filter((c) => byCat.has(c)).map((c) => h("div", { class: "topo-cat" },
@@ -635,6 +846,15 @@ export function topologyTab(ctx: TopoContext) {
         ["Labels", Object.keys(d.labels ?? {}).length ? h("div", { class: "small mono" }, ...Object.entries(d.labels!).map(([k, v]) => h("div", {}, `${k}=${v}`))) : ""]]),
       section(`Ports in use (${used.length} of ${d.ports.length})`, portTable(d, used)),
       d.logical.length ? section("Logical interfaces", portTable(d, d.logical)) : null,
+      d.routing ? section("Routing", kv([["AS", d.routing.asn ? String(d.routing.asn) : ""], ["Router ID", d.routing.routerId ?? ""],
+        ["Route reflector", d.routing.rr ? "yes, for some peers" : ""], ["OSPF", (d.routing.ospf ?? []).join(", ")], ["IS-IS", (d.routing.isis ?? []).join(", ")],
+        ["PIM", d.routing.pim ? `yes${d.routing.rpTargets?.length ? ", RP " + d.routing.rpTargets.join(", ") : ""}` : ""],
+        ["Holds RP", (d.routing.rp ?? []).join(", ")]]),
+        sessList(g_().sessions.filter((x) => x.a.node === d.id || x.b.node === d.id), d.id)) : null,
+      d.overlay ? section("Overlay", kv([["VTEP", d.overlay.vtep ? `${d.overlay.vtep} (${d.overlay.source ?? "?"})` : ""],
+        ["NVE", d.overlay.nve ? goRes(d.overlay.nve) : ""], ["Host reachability", d.overlay.hostReachability ?? ""], ["L2 multicast", d.overlay.l2Group ?? ""],
+        ["Border gateway", d.overlay.bgw ? h("span", {}, goRes(d.overlay.bgw.res), ` site ${d.overlay.bgw.multisiteId ?? "?"}, DCI ${(d.overlay.bgw.interconnect ?? []).join(", ") || "none"}`) : ""]]),
+        segList(g_().segments.filter((sg) => sg.members.some((m) => m.device === d.id)), d.id)) : null,
       section(`Configured by (${d.resources.length})`,
         ...CAT_ORDER.filter((c) => byCat.has(c)).map((c) => h("div", { class: "topo-cat" }, h("div", { class: "muted small" }, CAT_LABEL[c]),
           h("div", { class: "topo-list" }, ...byCat.get(c)!.map((r) => h("div", {}, goRes(r.id), " ", readyTag(r.ready, r.reason), r.paused ? tag("paused", "tag-warn") : null)))))),
@@ -670,6 +890,7 @@ export function topologyTab(ctx: TopoContext) {
           ["Operational", f.operational === "True" ? "up" : f.operational === "False" ? "down" : "unknown"],
           ["Description", f.description ?? ""], ["MTU", f.mtu ? String(f.mtu) : ""],
           ["IPv4", (f.ipv4 ?? []).join(", ")], ["IPv6", (f.ipv6 ?? []).join(", ")], ["Unnumbered", f.unnumbered ?? ""], ["Member of", f.memberOf ?? ""],
+          ["Runs", f.protocols?.length ? h("div", {}, ...f.protocols.map((x) => h("div", {}, x))) : ""],
           ["Not ready", f.ready !== "True" ? [f.reason, f.message].filter(Boolean).join(": ") : ""]]))
         : h("p", { class: "muted" }, "No Interface object configures this port; the operator leaves it alone."),
       ls.length ? section("Links", h("div", { class: "topo-list" }, ...ls.map((l) => h("div", {}, goLink(l), " ", linkTag(l))))) : null,
@@ -699,12 +920,106 @@ export function topologyTab(ctx: TopoContext) {
     ];
   }
 
+  const g_ = () => graph!;
+  const sessTag = (x: { state: string }) => h("span", { class: "tag ss-tag st-" + x.state, title: SESS_TEXT[x.state] ?? TUN_TEXT[x.state] }, x.state);
+  const goSess = (x: TopoSession, from?: string) => {
+    const other = from ? (x.a.node === from ? x.b : x.a) : undefined;
+    return h("button", { class: "link small", onclick: () => select({ t: "sess", id: x.id }, true) },
+      other ? `${x.proto.toUpperCase()} → ${sessEnd(other)}` : `${x.proto.toUpperCase()} ${sessEnd(x.a)} — ${sessEnd(x.b)}`);
+  };
+  const goSeg = (sg: TopoSegment) => h("button", { class: "link small", onclick: () => select({ t: "seg", id: sg.id }, true) }, `VNI ${sg.vni} (${sg.type}${sg.vrf ? " " + sg.vrf : ""})`);
+  const sessList = (xs: TopoSession[], from?: string) => xs.length
+    ? h("div", { class: "topo-list" }, ...xs.map((x) => h("div", {}, goSess(x, from), " ", sessTag(x))))
+    : h("p", { class: "muted small" }, "No sessions.");
+  const segList = (xs: TopoSegment[], dev?: string) => xs.length
+    ? h("div", { class: "topo-list" }, ...xs.map((sg) => { const m = dev ? sg.members.find((y) => y.device === dev) : undefined;
+      return h("div", {}, goSeg(sg), " ", m ? readyTag(m.ready, m.reason) : h("span", { class: "muted small" }, `${sg.members.length} devices`)); }))
+    : h("p", { class: "muted small" }, "No VNIs.");
+
+  function routingSummary(g: TopoGraph): Child[] {
+    if (!g.sessions.length) return [];
+    const count = (proto: string) => {
+      const m = new Map<string, number>();
+      for (const x of g.sessions) if (x.proto === proto) m.set(x.state, (m.get(x.state) ?? 0) + 1);
+      return h("span", {}, ...[...m].map(([st, n]) => h("span", { class: "tag ss-tag st-" + st, title: SESS_TEXT[st] }, `${n} ${st}`)));
+    };
+    const bad = g.sessions.filter((x) => x.state !== "up");
+    return [section("Routing",
+      kv([["BGP sessions", count("bgp")], ["OSPF adjacencies", count("ospf")]]),
+      bad.length ? h("div", {}, h("div", { class: "muted small" }, "Not up"), sessList(bad)) : h("p", { class: "muted small" }, "Every session is up."),
+      layer_() !== "routing" ? h("button", { class: "small", onclick: () => { layerSel.value = "routing"; store.set("layer", "routing"); draw(); renderSide(); } }, "Show the routing layer") : null)];
+  }
+
+  function overlaySummary(g: TopoGraph): Child[] {
+    if (!g.segments.length && !g.devices.some((d) => d.overlay)) return [];
+    const vteps = g.devices.filter((d) => d.overlay?.vtep);
+    const bgws = g.devices.filter((d) => d.overlay?.bgw);
+    return [section("Overlay",
+      kv([["VTEPs", vteps.map((d) => d.name).join(", ") || "none"], ["Border gateways", bgws.map((d) => d.name).join(", ")]]),
+      segList(g.segments),
+      layer_() !== "overlay" ? h("button", { class: "small", onclick: () => { layerSel.value = "overlay"; store.set("layer", "overlay"); draw(); renderSide(); } }, "Show the overlay layer") : null)];
+  }
+
+  function sessView(x: TopoSession): Child[] {
+    const end = (e: TopoSession["a"], title: string) => section(title,
+      kv([["Node", e.node.startsWith("ext:") ? `${nodeName(e.node)} (not managed)` : goNode(e.node)],
+        ["Port", e.port && !e.node.startsWith("ext:") ? goPort(e.node, e.port) : e.port ?? ""],
+        ["Address", e.address ?? ""], ["AS", e.asn ? String(e.asn) : ""], ["Role", e.role ?? ""],
+        ["Reports", e.state ?? (e.res ? "no state" : "")],
+        ["Configured by", e.res ? goRes(e.res) : e.node.startsWith("ext:") ? "not managed" : h("span", { class: "err" }, "nothing on this end")]]));
+    const link = x.link ? g_().links.find((l) => l.id === x.link) : undefined;
+    return [
+      h("h3", {}, x.proto === "bgp" ? "BGP session " : "OSPF adjacency ", sessTag(x)),
+      h("p", { class: "small" }, SESS_TEXT[x.state] ?? x.state),
+      x.detail ? h("p", { class: "small err" }, x.detail) : null,
+      x.info?.length ? h("p", { class: "small" }, x.info.join(" · ")) : null,
+      link ? kv([["Over link", h("span", {}, goLink(link), " ", linkTag(link))]]) : null,
+      end(x.a, nodeName(x.a.node)), end(x.b, nodeName(x.b.node)),
+      section("Where it comes from", h("ul", { class: "small topo-sources" }, ...x.sources.map((y) => h("li", {}, y)))),
+    ];
+  }
+
+  function segView(sg: TopoSegment): Child[] {
+    return [
+      h("h3", {}, `VNI ${sg.vni} `, tag(sg.type === "L2" ? "L2 (bridged)" : "L3 (routed)")),
+      kv([["VRF", sg.vrf ?? ""], ["BUM traffic", sg.group ? `multicast group ${sg.group}` : "ingress replication (or not set)"],
+        ["Devices", String(sg.members.length)],
+        ["EVPN domains", sg.domains.length ? sg.domains.map((d) => "of " + d).join(", ") : "none (no BGP session carries L2VPN EVPN)"],
+        ["Tunnels", `${sg.tunnels.filter((t) => t.kind === "fabric").length} within a domain, ${sg.tunnels.filter((t) => t.kind === "multisite").length} between border gateways`]]),
+      sg.detail ? h("p", { class: "small err" }, sg.detail) : null,
+      h("p", { class: "muted small" }, "A frame from a host enters a member's VLAN on one of its carrying ports, is wrapped in VXLAN with this VNI at that device's VTEP, crosses the underlay to the destination VTEP, and is unwrapped into the same VLAN there. Between sites, the border gateway unwraps it and wraps it again towards the other site's border gateway."),
+      h("p", { class: "muted small" }, "An EVPN domain is a set of devices that exchange EVPN routes over BGP (L2VPN EVPN), named after its first device. VTEPs build tunnels only within their domain; domains are joined only through border gateways."),
+      h("table", { class: "topo-table" },
+        h("tr", {}, ...["Device", "Domain", "VLAN", "VTEP", "Ports", "State"].map((t) => h("th", {}, t))),
+        ...sg.members.map((m) => h("tr", {},
+          h("td", {}, goNode(m.device), m.bgw ? " " : null, m.bgw ? tag("BGW") : null), h("td", { class: "small" }, m.domain ?? "—"),
+          h("td", {}, m.vlan ? String(m.vlan) : "—"), h("td", { class: "mono" }, m.vtep ?? "—"),
+          h("td", {}, ...(m.ports ?? []).map((p) => h("span", {}, goPort(m.device, p), " "))),
+          h("td", {}, readyTag(m.ready, m.reason), m.detail ? h("div", { class: "muted small" }, m.detail) : null)))),
+      section("Objects", h("div", { class: "topo-list" }, ...sg.members.flatMap((m) => m.res.map((id) => h("div", {}, goRes(id)))))),
+      vniSel.value !== sg.id && layer_() === "overlay" ? h("button", { class: "small", onclick: () => { vniSel.value = sg.id; store.set("vni", sg.id); draw(); } }, "Draw only this VNI") : null,
+    ];
+  }
+
+  function tunView(t: Tunnel): Child[] {
+    const a = devById(t.a), b = devById(t.b);
+    return [
+      h("h3", {}, t.kind === "multisite" ? "Multi-site VXLAN tunnel " : "VXLAN tunnel ", sessTag(t)),
+      h("p", { class: "small" }, TUN_TEXT[t.state]),
+      t.kind === "multisite" ? h("p", { class: "small" }, "Between border gateways of two EVPN domains, over the DCI: each BGW unwraps the frames from its own fabric and wraps them again towards the other site.") : null,
+      kv([["From", h("span", {}, goNode(t.a), ` VTEP ${a?.overlay?.vtep ?? "?"}`)], ["To", h("span", {}, goNode(t.b), ` VTEP ${b?.overlay?.vtep ?? "?"}`)]]),
+      h("p", { class: "muted small" }, "With BGP host reachability, the tunnel isn't configured as such: it exists because both VTEPs advertise the same VNI in EVPN. Its packets travel the underlay between the two VTEP addresses."),
+      section("VNIs", segList(g_().segments.filter((sg) => t.vnis.includes(sg.vni)))),
+    ];
+  }
+
   function extView(e: TopoExternal): Child[] {
     return [
       h("h3", {}, e.name, " ", tag("not managed")),
       h("p", { class: "muted small" }, "A neighbor without a Device object in this cluster: named by an interface-neighbor-raw annotation or seen by LLDP."),
       kv([["Chassis ID", e.chassisId ?? ""], ["Ports", e.ports.join(", ")]]),
       section("Links", h("div", { class: "topo-list" }, ...linksOf(e.id).map((l) => h("div", {}, goLink(l), " ", linkTag(l))))),
+      g_().sessions.some((x) => x.a.node === e.id || x.b.node === e.id) ? section("Sessions", sessList(g_().sessions.filter((x) => x.a.node === e.id || x.b.node === e.id), e.id)) : null,
     ];
   }
 

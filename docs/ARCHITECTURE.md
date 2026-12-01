@@ -518,6 +518,19 @@ Canopy features:
   - Every kind has a category (interfaces, link, routing, overlay, policy, system,
     provider, ipam, fabric); a test fails when the operator serves a kind that has
     none.
+  - Routing layer (`layers.go`): BGP sessions paired from the `BGPPeer` objects on
+    both ends (the peer address resolved to another Device's interface address, or
+    to the unmanaged neighbor behind the local port whose subnet holds it), and OSPF
+    adjacencies, intended where both ends of a link run OSPF (not passive), observed
+    from `OSPF.status.neighbors`. States: up, down, missing, partial (one end
+    configured), unknown. Per Device: AS, router ID, route reflector, PIM and the
+    rendezvous points it holds; per port: what runs on it.
+  - Overlay layer: per Device the VTEP (NVE source address) and border gateway
+    (`BorderGateway`); segments, one per VNI, from `EVPNInstance` (with its VLAN and
+    the ports carrying it) and `VRF` with a VNI. EVPN domains are the Devices joined
+    by BGP sessions carrying L2VPN EVPN, leaving out the sessions a border gateway
+    marks fabric-external. VXLAN tunnels run between a segment's VTEPs within a
+    domain, and between border gateways across domains.
 
 #### Two connection modes
 
@@ -621,7 +634,9 @@ NX-OS native `System/...`). Fixtures must use the same path style as the provide
   - Topology tab: the cluster drawn as Devices, ports and links, grouped and
     ranked by Device labels the user picks (site or AZ, role, border gateway);
     clicking anything shows the objects behind it. It reloads every 10 seconds and
-    highlights what changed.
+    highlights what changed. A layer picker draws the physical links, the routing
+    layer (BGP sessions, OSPF adjacencies) or the overlay layer (VTEPs, VXLAN
+    tunnels, the ports carrying a VNI).
   - The two links between them are explicit: *Browse in Devices* opens a cluster
     Device's connection in the Devices workspace (tagged "cluster" while
     connected), and fixtures are built from snapshots taken there.
@@ -811,9 +826,13 @@ M1 is useful on its own: it already replaces most ad-hoc `gnmic` exploration.
 - M5, M6: done.
 - M7: done: keychain, packaging, docs, and the TUI (`canopy tui`, `internal/tui`, tview).
 - M8: phase 1 done (2026-12-01), verified against the devlab fabric (two Cisco AZs
-  with border gateways and a DCI router, one Nokia AZ). Phases 2-6 open; phase 6 needs
-  the routing and overlay layers (3, 4), the fabric's BGP/EVPN config, and for 6b host
-  containers in the lab.
+  with border gateways and a DCI router, one Nokia AZ). Phases 3 and 4 (routing and
+  overlay layers) done (2026-12-02), verified against the same fabric with OSPF, PIM
+  and iBGP EVPN in both Cisco AZs. Still to draw: BFD, static routes and IS-IS
+  adjacencies (the operator reports no IS-IS neighbors), policies on sessions,
+  ESI/vPC. Border gateways are modelled from `BorderGateway` but untested against
+  a live cluster until the operator's Cisco BGW support lands. Phases 2, 5 and 6
+  open; 6b needs host containers in the lab (now there).
 
 Earlier status (2026-11-12): M1 done. M2 partly done (`internal/models`): `github` sources
 versioned by tags (tarball, SR Linux, OpenConfig) or folders (Trees API plus raw files,

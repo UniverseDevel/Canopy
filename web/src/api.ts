@@ -208,12 +208,23 @@ export interface TopoIface {
   unnumbered?: string; memberOf?: string; ready: string; configured?: string; operational?: string; reason?: string; message?: string;
   paused: boolean; referencedBy?: string[]; conditions?: Condition[];
   neighbors?: { systemName?: string; chassisId?: string; portId?: string; validation?: string }[];
+  switchport?: { mode?: string; accessVlan?: number; nativeVlan?: number; allowedVlans?: number[]; allVlans?: boolean };
+  protocols?: string[];
 }
+export interface TopoRouting { asn?: number; routerId?: string; bgp?: string; rr?: boolean; ospf?: string[]; isis?: string[]; pim?: boolean; rp?: string[]; rpTargets?: string[] }
+export interface TopoBGW { res: string; multisiteId?: number; source?: string; interconnect?: string[]; fabricPeers?: string[]; ready: string }
+export interface TopoOverlay { vtep?: string; source?: string; nve?: string; hostReachability?: string; l2Group?: string; ready?: string; bgw?: TopoBGW; domain?: string }
+export interface TopoSessionEnd { node: string; res?: string; address?: string; port?: string; asn?: number; state?: string; role?: string }
+export interface TopoSession { id: string; proto: string; a: TopoSessionEnd; b: TopoSessionEnd; state: string; detail?: string; info?: string[]; link?: string; sources: string[] }
+export interface TopoSegmentMember { device: string; vlan?: number; res: string[]; vtep?: string; ports?: string[]; domain?: string; bgw?: boolean; ready: string; reason?: string; detail?: string }
+export interface TopoTunnel { a: string; b: string; kind: string; ready: boolean }
+export interface TopoSegment { id: string; vni: number; type: string; group?: string; vrf?: string; members: TopoSegmentMember[]; domains: string[]; tunnels: TopoTunnel[]; detail?: string }
 export interface TopoPort { name: string; type?: string; speeds?: number[]; transceiver?: string; reported: boolean; iface?: TopoIface }
 export interface TopoDevice {
   id: string; namespace: string; name: string; labels?: Record<string, string>; provider?: string; address?: string; hostname?: string;
   manufacturer?: string; model?: string; serial?: string; firmware?: string; phase?: string; ready: string; paused: boolean;
   portSummary?: string; conditions?: Condition[]; ports: TopoPort[]; logical: TopoPort[]; resources: string[];
+  routing?: TopoRouting; overlay?: TopoOverlay;
 }
 export interface TopoExternal { id: string; name: string; chassisId?: string; ports: string[] }
 export interface TopoEndpoint { node: string; port: string; iface?: string }
@@ -227,6 +238,7 @@ export interface TopoResource {
 export interface TopoGraph {
   devices: TopoDevice[]; externals: TopoExternal[]; links: TopoLink[]; resources: TopoResource[];
   kinds: { group: string; kind: string; category: string; count: number }[]; skipped?: string[];
+  sessions: TopoSession[]; segments: TopoSegment[];
 }
 
 export const opApi = {

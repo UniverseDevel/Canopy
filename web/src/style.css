@@ -649,3 +649,39 @@ tr.muted td { color: var(--muted); }
 .topo-link.hl .line { stroke-width: 4; }
 .topo-dev, .topo-link, .topo-port { transition: opacity .15s; }
 .device .dev-browse { flex: none; }
+
+/* Topology layers: routing sessions, OSPF adjacencies, VXLAN tunnels */
+.topo-links.faint .topo-link .line { opacity: .3; stroke-width: 1.5; }
+.topo-sess { cursor: pointer; }
+.topo-sess .hit { fill: none; stroke: transparent; stroke-width: 10; }
+.topo-sess .line { fill: none; stroke-width: 2.5; }
+.topo-sess.ospf .line { stroke-width: 5; stroke-linecap: round; opacity: .75; }
+.topo-sess.bgp .line { stroke-dasharray: 7 4; }
+.topo-sess.tun .line { stroke-dasharray: 2 5; stroke-width: 3; stroke-linecap: round; }
+.topo-sess:hover .line, .topo-sess.sel .line { stroke-width: 5; }
+.topo-sess.ospf:hover .line, .topo-sess.ospf.sel .line { stroke-width: 8; }
+.topo-sess.st-up .line { stroke: #2f9e6e; } .topo-sess.st-down .line { stroke: #d9534f; }
+.topo-sess.st-missing .line { stroke: #e08a1e; } .topo-sess.st-partial .line { stroke: #8e5bd0; }
+.topo-sess.st-unknown .line { stroke: #9aa1ad; }
+.topo-sess.tun.st-up .line { stroke: #3b7dd8; }
+.topo-sess.chg .line { stroke-width: 6; }
+.topo-svg.dim .topo-sess:not(.hl) { opacity: .1; }
+.topo-sess.hl .line { stroke-width: 4.5; }
+.topo-sess { transition: opacity .15s; }
+.topo-sub.layer-sub { fill: var(--accent); }
+.topo-port.carry rect { stroke: #3b7dd8; stroke-width: 3; }
+.topo-legend i.ss { display: inline-block; width: 22px; height: 0; border-top: 3px solid var(--muted); }
+.topo-legend i.ss.bgp { border-top-style: dashed; }
+.topo-legend i.ss.ospf { border-top-width: 5px; }
+.topo-legend i.ss.tun { border-top-style: dotted; border-top-color: #3b7dd8; }
+.topo-legend i.ss.st-up { border-top-color: #2f9e6e; } .topo-legend i.ss.st-down { border-top-color: #d9534f; }
+.topo-legend i.ss.st-missing { border-top-color: #e08a1e; } .topo-legend i.ss.st-partial { border-top-color: #8e5bd0; }
+.topo-legend i.ss.st-unknown { border-top-color: #9aa1ad; }
+.topo-legend i.pt.pt-carry { background: var(--panel); border: 2px solid #3b7dd8; }
+.topo-legend i.pt.pt-bgw { background: var(--panel); border: 2px solid #c0612b; }
+.ss-tag { margin-right: 4px; }
+.ss-tag.st-up { background: #2f9e6e22; color: #1f7a5a; } .ss-tag.st-down { background: #d9534f22; color: var(--err); }
+.ss-tag.st-missing { background: #e08a1e22; color: #a8650f; } .ss-tag.st-partial { background: #8e5bd022; color: #7244b0; }
+.ss-tag.st-unknown { background: #9aa1ad22; color: var(--muted); }
+.topo-sess.tun.multisite .line { stroke-dasharray: 10 4 2 4; stroke-width: 3.5; }
+.topo-sess.tun.multisite.st-up .line { stroke: #c0612b; }

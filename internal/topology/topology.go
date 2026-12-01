@@ -8,6 +8,7 @@ package topology
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -28,6 +29,8 @@ type Graph struct {
 	Resources []*Resource `json:"resources"` // every object but Devices, placed
 	Kinds     []KindInfo  `json:"kinds"`     // every served kind, also those with no objects
 	Skipped   []string    `json:"skipped,omitempty"`
+	Sessions  []*Session  `json:"sessions"` // routing layer: BGP sessions, OSPF adjacencies
+	Segments  []*Segment  `json:"segments"` // overlay layer: VNIs
 }
 
 // KindInfo is one served kind and how many objects it has.
@@ -71,6 +74,8 @@ type Device struct {
 	Ports     []*Port  `json:"ports"`
 	Logical   []*Port  `json:"logical"`
 	Resources []string `json:"resources"` // IDs of the objects configuring it
+	Routing   *Routing `json:"routing,omitempty"`
+	Overlay   *Overlay `json:"overlay,omitempty"`
 }
 
 // Port is a physical port or a logical interface.
@@ -104,6 +109,8 @@ type Iface struct {
 	ReferencedBy []string    `json:"referencedBy,omitempty"` // IDs of objects that refer to it
 	Neighbors    []Neighbor  `json:"neighbors,omitempty"`
 	Conditions   []Condition `json:"conditions,omitempty"`
+	Switchport   *Switchport `json:"switchport,omitempty"`
+	Protocols    []string    `json:"protocols,omitempty"` // what runs on it: "OSPF UNDERLAY area 0", "VTEP source", ...
 }
 
 // Neighbor is an LLDP neighbor as the operator reports it.
@@ -205,6 +212,9 @@ type builder struct {
 	links   map[string]*Link
 	ifaces  map[string]*ifaceAt // Interface resource ID -> where it sits
 	lldpOn  map[string]bool     // Device ID -> evidently runs LLDP (lldpDevice)
+	// layers
+	addrs    map[netip.Addr]*addrAt // interface address -> where it is
+	sessions map[string]*Session
 }
 
 type ifaceAt struct {
@@ -237,6 +247,7 @@ func (b *builder) build(objs []k8s.Object, kinds []k8s.GroupKind) {
 	b.place()
 	b.ports()
 	b.linksFromObjects()
+	b.layers()
 	for _, k := range kinds {
 		b.g.Kinds = append(b.g.Kinds, KindInfo{Group: k.Group, Kind: k.Kind, Category: Category(k.Group, k.Kind), Count: counts[k.Group+"/"+k.Kind]})
 	}
@@ -661,6 +672,12 @@ func (b *builder) finish() {
 	}
 	if b.g.Resources == nil {
 		b.g.Resources = []*Resource{}
+	}
+	if b.g.Sessions == nil {
+		b.g.Sessions = []*Session{}
+	}
+	if b.g.Segments == nil {
+		b.g.Segments = []*Segment{}
 	}
 }
 
