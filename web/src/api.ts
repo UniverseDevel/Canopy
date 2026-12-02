@@ -247,7 +247,7 @@ export interface TraceEnd { node: string; port: string }
 export interface TraceHeader { layer: string; text: string; outer?: boolean }
 export interface TraceHop { node: string; in?: string; out?: string; link?: string; role: string; action: string; headers: TraceHeader[]; wrap?: string }
 export interface TraceResult {
-  vni: number; vlan?: number; from: TraceEnd; to: TraceEnd; kind: string; blocked?: string; paths: TraceHop[][]; notes?: string[];
+  vni: number; vlan?: number; from: TraceEnd; to: TraceEnd; fromHost?: string; toHost?: string; kind: string; blocked?: string; paths: TraceHop[][]; notes?: string[];
   bum?: { mode: string; group?: string; rp?: string[]; receivers?: string[]; text: string };
 }
 

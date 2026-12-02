@@ -21,15 +21,17 @@ type TraceEnd struct {
 
 // Trace is the result.
 type Trace struct {
-	VNI     int64    `json:"vni"`
-	VLAN    int64    `json:"vlan,omitempty"`
-	From    TraceEnd `json:"from"`
-	To      TraceEnd `json:"to"`
-	Kind    string   `json:"kind"` // local (same device), fabric (one EVPN domain), multisite (through border gateways), blocked
-	Blocked string   `json:"blocked,omitempty"`
-	Paths   [][]*Hop `json:"paths"` // one per equal-cost path
-	BUM     *BUM     `json:"bum,omitempty"`
-	Notes   []string `json:"notes,omitempty"`
+	VNI      int64    `json:"vni"`
+	VLAN     int64    `json:"vlan,omitempty"`
+	From     TraceEnd `json:"from"`
+	To       TraceEnd `json:"to"`
+	FromHost string   `json:"fromHost,omitempty"` // the host behind From's port
+	ToHost   string   `json:"toHost,omitempty"`
+	Kind     string   `json:"kind"` // local (same device), fabric (one EVPN domain), multisite (through border gateways), blocked
+	Blocked  string   `json:"blocked,omitempty"`
+	Paths    [][]*Hop `json:"paths"` // one per equal-cost path
+	BUM      *BUM     `json:"bum,omitempty"`
+	Notes    []string `json:"notes,omitempty"`
 }
 
 // Hop is one device on the way.
@@ -66,8 +68,61 @@ type adj struct {
 
 const maxPaths = 8
 
-// TraceFrame traces a frame on a segment (by VNI) between two ports.
+// TraceFrame traces a frame on a segment (by VNI) between two ports. When a
+// port's link leads to a host (an unmanaged neighbor), the host is the first
+// or last hop.
 func (g *Graph) TraceFrame(vni int64, from, to TraceEnd) *Trace {
+	t := g.traceFrame(vni, from, to)
+	if t.Kind != "blocked" {
+		g.addHosts(t)
+	}
+	return t
+}
+
+// hostAt is the unmanaged neighbor behind a Device port, with its port and
+// the link.
+func (g *Graph) hostAt(e TraceEnd) (node, port, link string) {
+	for _, l := range g.Links {
+		for _, x := range [][2]Endpoint{{l.A, l.B}, {l.B, l.A}} {
+			if x[0].Node == e.Node && PortKey(x[0].Port) == PortKey(e.Port) && strings.HasPrefix(x[1].Node, "ext:") {
+				return x[1].Node, x[1].Port, l.ID
+			}
+		}
+	}
+	return "", "", ""
+}
+
+func (g *Graph) addHosts(t *Trace) {
+	var dev *Device
+	for _, d := range g.Devices {
+		if d.ID == t.From.Node {
+			dev = d
+		}
+	}
+	if h, hp, l := g.hostAt(t.From); h != "" {
+		t.FromHost = nodeShort(h)
+		hs := []*Header{{Layer: "Ethernet", Text: "source host → destination host"}}
+		if tagged(dev, t.From.Port, t.VLAN) {
+			hs = append(hs, &Header{Layer: "802.1Q", Text: fmt.Sprintf("VLAN %d", t.VLAN)})
+		}
+		hs = append(hs, &Header{Layer: "payload", Text: "IP packet / ARP"})
+		for i, p := range t.Paths {
+			hop := &Hop{Node: h, Out: hp, Link: l, Role: "source host", Headers: hs,
+				Action: fmt.Sprintf("sends the frame to %s %s", nodeShort(t.From.Node), t.From.Port)}
+			t.Paths[i] = append([]*Hop{hop}, p...)
+		}
+	}
+	if h, hp, l := g.hostAt(t.To); h != "" {
+		t.ToHost = nodeShort(h)
+		for i, p := range t.Paths {
+			p[len(p)-1].Link = l
+			t.Paths[i] = append(p, &Hop{Node: h, In: hp, Role: "destination host", Headers: []*Header{},
+				Action: "receives the frame: the overlay is invisible to it, as if both hosts sat on one switch"})
+		}
+	}
+}
+
+func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 	t := &Trace{VNI: vni, From: from, To: to, Paths: [][]*Hop{}}
 	var seg *Segment
 	for _, s := range g.Segments {

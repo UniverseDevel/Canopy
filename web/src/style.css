@@ -728,3 +728,8 @@ tr.muted td { color: var(--muted); }
 .hdr.outer { background: #3b7dd81a; border-color: #3b7dd855; }
 .cap-seen { fill: none; stroke-width: 3; stroke-dasharray: 2 6; stroke-linecap: round; stroke: #9aa1ad; pointer-events: stroke; }
 .cap-seen.fwd { stroke: #2f9e6e; } .cap-seen.rev { stroke: #3b7dd8; } .cap-seen.fwd.rev { stroke: #8e5bd0; }
+.topo-tracebar { flex-wrap: wrap; gap: 8px; padding: 6px 8px; border: 1px solid #e0a40066; background: #e0a40014; border-radius: 6px; }
+.topo-tracebar select { max-width: 22em; }
+.trace-path { pointer-events: stroke; cursor: pointer; opacity: .35; stroke-width: 5; }
+.trace-path.sel { opacity: .8; stroke-width: 7; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; }

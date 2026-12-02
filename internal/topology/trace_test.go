@@ -116,3 +116,30 @@ func TestTraceThroughBorderGateways(t *testing.T) {
 		t.Errorf("wraps = %v", wraps)
 	}
 }
+
+func TestTraceStartsAndEndsAtHosts(t *testing.T) {
+	objs := fabric()
+	for i := range objs {
+		if objs[i].Name == "leaf01-eth1-10" {
+			objs[i].Annotations = map[string]string{NeighborRawAnnotation: "host01::eth1"}
+		}
+	}
+	g := Build(objs, nil)
+	upAll(g)
+	tr := g.TraceFrame(100010, TraceEnd{Node: "lab/leaf01", Port: "eth1/10"}, TraceEnd{Node: "lab/leaf02", Port: "eth1/5"})
+	p := tr.Paths[0]
+	if tr.FromHost != "host01" || p[0].Node != "ext:host01" || p[0].Role != "source host" || p[0].Link == "" {
+		t.Fatalf("first hop = %+v (fromHost %q)", p[0], tr.FromHost)
+	}
+	if p[1].Node != "lab/leaf01" || tr.ToHost != "" {
+		t.Errorf("second hop = %+v, toHost %q", p[1], tr.ToHost)
+	}
+	// the host sends the frame tagged: eth1/10 is a trunk for VLAN 10
+	tag := false
+	for _, h := range p[0].Headers {
+		tag = tag || h.Layer == "802.1Q"
+	}
+	if !tag {
+		t.Errorf("host headers = %+v", p[0].Headers)
+	}
+}

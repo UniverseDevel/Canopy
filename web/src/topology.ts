@@ -78,7 +78,7 @@ type Sel = { t: "cluster" } | { t: "device"; id: string } | { t: "port"; dev: st
 interface Tunnel { id: string; a: string; b: string; vnis: number[]; state: string; kind: string }
 
 // geometry
-const PW = 38, PH = 16, PORT_W = 32, BOX_MIN = 170, BOX_H = 62, ROW_GAP = 120, COL_GAP = 90, GROUP_PAD = 24;
+const PW = 38, PH = 16, PORT_W = 32, BOX_MIN = 170, BOX_H = 62, ROW_GAP = 120, COL_GAP = 90, GROUP_PAD = 24, HOST_GAP = 70;
 
 interface Placed { x: number; y: number; w: number; h: number }
 
@@ -111,6 +111,15 @@ export function topologyTab(ctx: TopoContext) {
   layerSel.addEventListener("change", () => { store.set("layer", layerSel.value); draw(); renderSide(); });
   vniSel.addEventListener("change", () => { store.set("vni", vniSel.value); draw(); });
   const status = h("span", { class: "muted small" });
+  // the trace bar: pick where a frame starts and ends, by host or by port
+  const traceFrom = h("select", { title: "Where the frame starts: a host, or a port carrying a VNI" }) as HTMLSelectElement;
+  const traceTo = h("select", { title: "Where it goes: a host or port on the same VNI" }) as HTMLSelectElement;
+  const traceBar = h("div", { class: "row topo-tracebar", hidden: true },
+    h("b", { class: "small" }, "Trace a frame"),
+    h("label", { class: "small" }, "from ", traceFrom), h("label", { class: "small" }, "to ", traceTo),
+    h("button", { class: "small primary", onclick: () => { const f = endOf(traceFrom.value), to = endOf(traceTo.value); if (f && to) runTrace(f.vni, f.end, to.end); } }, "Trace"),
+    h("button", { class: "small", title: "Close the trace bar and remove the trace", onclick: () => { traceBar.hidden = true; trace = null; capture = null; select({ t: "cluster" }); } }, "✕"));
+  traceFrom.addEventListener("change", () => fillTraceTo());
   for (const [el, k] of [[groupKey, "groupKey"], [roleKey, "roleKey"], [bgwKey, "bgwKey"]] as const) {
     el.addEventListener("change", () => { store.set(k, el.value.trim()); fitted = false; draw(); if (k === "groupKey") ctx.groupingChanged?.(); });
   }
@@ -119,6 +128,7 @@ export function topologyTab(ctx: TopoContext) {
   liveChk.addEventListener("change", () => { store.set("live", liveChk.checked ? "1" : "0"); schedule(); });
 
   const toolbar = h("div", { class: "row topo-toolbar" },
+    h("button", { class: "small", title: "Trace a frame between two hosts or ports: every hop, where it is wrapped in VXLAN and unwrapped, every equal-cost path", onclick: () => openTraceBar() }, "Trace…"),
     h("label", { class: "small", title: "Physical: ports and cabling. Routing: BGP sessions and OSPF adjacencies. Overlay: VTEPs, VXLAN tunnels and the ports carrying each VNI." }, "Layer ", layerSel),
     vniLabel,
     h("label", { class: "small", title: "Device label that groups Devices into boxes (an AZ, site or pod). Empty: no groups." }, "Group by ", groupKey),
@@ -180,7 +190,7 @@ export function topologyTab(ctx: TopoContext) {
     side, changesBox);
 
   const el = h("div", { class: "topology op-split" },
-    h("div", { class: "topo-main" }, toolbar, h("div", { class: "topo-stage" }, canvas, empty, status), legend),
+    h("div", { class: "topo-main" }, toolbar, traceBar, h("div", { class: "topo-stage" }, canvas, empty, status), legend),
     aside);
 
   // pan and zoom
@@ -387,7 +397,15 @@ export function topologyTab(ctx: TopoContext) {
       }
       return best;
     };
-    for (const e of g.externals) { const i = extGroup(e); (extAfter.get(i) ?? extAfter.set(i, []).get(i)!).push(e); }
+    // a neighbor linked to a single Device (a host on a leaf) sits right under
+    // that Device; others (a DCI router between sites) go beside the groups
+    const hostOf = new Map<string, string>();
+    for (const e of g.externals) {
+      const peers = new Set(g.links.filter((l) => l.a.node === e.id || l.b.node === e.id).map((l) => (l.a.node === e.id ? l.b.node : l.a.node)));
+      const only = peers.size === 1 ? [...peers][0] : "";
+      if (only && !only.startsWith("ext:")) hostOf.set(e.id, only);
+    }
+    for (const e of g.externals) { if (hostOf.has(e.id)) continue; const i = extGroup(e); (extAfter.get(i) ?? extAfter.set(i, []).get(i)!).push(e); }
 
     groupNames.forEach((gn, gi) => {
       const devs = groups.get(gn)!;
@@ -406,7 +424,8 @@ export function topologyTab(ctx: TopoContext) {
           cx += w + 30;
         }
       });
-      const gh = ranks.length * (BOX_H + ROW_GAP) - ROW_GAP + 70;
+      const hosts = devs.some((d) => [...hostOf.values()].includes(d.id));
+      const gh = ranks.length * (BOX_H + ROW_GAP) - ROW_GAP + 70 + (hosts ? HOST_GAP + BOX_H : 0);
       groupBox.push({ name: gn, x, y: 0, w: gw, h: gh });
       x += gw + COL_GAP;
       const exts = extAfter.get(gi) ?? [];
@@ -423,8 +442,19 @@ export function topologyTab(ctx: TopoContext) {
         x += 150 + COL_GAP;
       }
     });
+    // hosts under their Device, side by side when there are several
+    const under = new Map<string, TopoExternal[]>();
+    for (const e of g.externals) { const d = hostOf.get(e.id); if (d) (under.get(d) ?? under.set(d, []).get(d)!).push(e); }
+    for (const [d, es] of under) {
+      const dp = pos.get(d);
+      if (!dp) continue;
+      const w = 130, gap = 16, span = es.length * w + (es.length - 1) * gap;
+      es.sort((a, b) => a.name.localeCompare(b.name)).forEach((e, i) =>
+        pos.set(e.id, { x: dp.x + dp.w / 2 - span / 2 + i * (w + gap), y: dp.y + dp.h + HOST_GAP, w, h: BOX_H }));
+    }
     // externals placed after the last group may still lack a level: fix y now that all devices are placed
     for (const e of g.externals) {
+      if (hostOf.has(e.id)) continue;
       const p = pos.get(e.id)!;
       const ys = g.links.filter((l) => l.a.node === e.id || l.b.node === e.id)
         .map((l) => pos.get(l.a.node === e.id ? l.b.node : l.a.node)?.y).filter((v): v is number => v !== undefined);
@@ -492,7 +522,8 @@ export function topologyTab(ctx: TopoContext) {
         s("rect", { class: "topo-box ext", x: p.x, y: p.y, width: p.w, height: p.h, rx: 18 }),
         s("text", { class: "topo-name", x: p.x + 14, y: p.y + 26 }, clip(e.name, 20)),
         s("text", { class: "topo-sub", x: p.x + 14, y: p.y + 44 }, "not managed"));
-      e.ports.forEach((pt, i) => portPos.set(e.id + "|" + pt, { x: p.x + 20 + (i % 4) * 34, y: p.y + p.h }));
+      const peerAbove = hostOf.has(e.id);
+      e.ports.forEach((pt, i) => portPos.set(e.id + "|" + pt, { x: p.x + 20 + (i % 4) * 34, y: peerAbove ? p.y : p.y + p.h }));
       layer.append(gEl);
     }
 
@@ -709,9 +740,8 @@ export function topologyTab(ctx: TopoContext) {
         return out;
       }
       case "trace": {
-        const p = trace?.paths[traceBranch];
-        if (!p) return out;
-        for (const hop of p) {
+        if (!trace) return out;
+        for (const hop of trace.paths.flat()) {
           out.nodes.add(hop.node);
           if (hop.link) out.links.add(hop.link);
           if (hop.in) out.ports.add(hop.node + "|" + hop.in);
@@ -937,6 +967,8 @@ export function topologyTab(ctx: TopoContext) {
       kv([["Device", goNode(d.id)], ["Type", p.type ?? ""], ["Speeds", p.speeds?.length ? p.speeds.map((x) => x + "G").join(", ") : ""],
         ["Transceiver", p.transceiver ?? ""], ["Reported by device", p.reported ? "yes" : "no (only configured)"]]),
       res ? controlsFor(res) : null,
+      g_().segments.some((sg) => sg.members.some((m) => m.device === d.id && (m.ports ?? []).includes(p.name)))
+        ? h("div", { class: "row topo-controls" }, h("button", { class: "small primary", title: "Trace a frame from the host behind this port", onclick: () => openTraceBar({ node: d.id, port: p.name }) }, "Trace from here…")) : null,
       f ? section("Configured by Interface " + f.name,
         kv([["Resource", goRes(f.id)], ["Type", f.type ?? ""], ["Admin state", f.adminState ?? ""],
           ["Operational", f.operational === "True" ? "up" : f.operational === "False" ? "down" : "unknown"],
@@ -1158,6 +1190,39 @@ export function topologyTab(ctx: TopoContext) {
     return out;
   }
 
+  // every place a frame can start or end: each port carrying a VNI, named by
+  // the host behind it when there is one
+  interface TraceEndOpt { key: string; vni: number; end: TraceEnd; label: string }
+  function traceEndOpts(): TraceEndOpt[] {
+    if (!graph) return [];
+    const out: TraceEndOpt[] = [];
+    for (const sg of graph.segments) for (const m of sg.members) for (const port of m.ports ?? []) {
+      const host = linksOf(m.device, port).map((l) => (l.a.node === m.device ? l.b : l.a)).find((e) => e.node.startsWith("ext:"));
+      const where = `${nodeName(m.device)} ${port}`;
+      out.push({ key: `${sg.vni}|${m.device}|${port}`, vni: sg.vni, end: { node: m.device, port },
+        label: (host ? `${nodeName(host.node)} (${where})` : where) + (graph.segments.length > 1 ? ` · VNI ${sg.vni}` : "") });
+    }
+    return out.sort((a, b) => a.label.localeCompare(b.label));
+  }
+  const endOf = (key: string) => traceEndOpts().find((o) => o.key === key);
+  function fillTraceTo() {
+    const f = endOf(traceFrom.value);
+    const keep = traceTo.value;
+    clear(traceTo);
+    for (const o of traceEndOpts()) if (f && o.vni === f.vni && o.key !== f.key) traceTo.append(h("option", { value: o.key }, o.label));
+    if ([...traceTo.options].some((o) => o.value === keep)) traceTo.value = keep;
+  }
+  function openTraceBar(from?: TraceEnd) {
+    const opts = traceEndOpts();
+    if (!opts.length) { toast("No port carries a VNI's VLAN: there is nothing to trace (the overlay needs VLANs mapped to VNIs and host ports carrying them)", "err"); return; }
+    clear(traceFrom);
+    for (const o of opts) traceFrom.append(h("option", { value: o.key }, o.label));
+    const pick = from ? opts.find((o) => o.end.node === from.node && o.end.port === from.port) : undefined;
+    if (pick) traceFrom.value = pick.key;
+    fillTraceTo();
+    traceBar.hidden = false;
+  }
+
   async function runTrace(vni: number, from: TraceEnd, to: TraceEnd) {
     try {
       trace = (await opApi.trace(ctx.options(), vni, from, to)).trace;
@@ -1225,11 +1290,14 @@ export function topologyTab(ctx: TopoContext) {
     const kindText: Record<string, string> = { local: "on one device", fabric: "within one EVPN domain", multisite: "between sites, through the border gateways", blocked: "no path" };
     return [
       h("h3", {}, "Frame trace ", tag(kindText[t.kind] ?? t.kind, t.kind === "blocked" ? "tag-warn" : "")),
-      h("p", { class: "small" }, `VNI ${t.vni}${t.vlan ? ` (VLAN ${t.vlan})` : ""}: `, goPort(t.from.node, t.from.port), " → ", goPort(t.to.node, t.to.port)),
+      h("p", { class: "small" }, `VNI ${t.vni}${t.vlan ? ` (VLAN ${t.vlan})` : ""}: `,
+        t.fromHost ? h("b", {}, t.fromHost + " ") : null, "(", goPort(t.from.node, t.from.port), ") → ",
+        t.toHost ? h("b", {}, t.toHost + " ") : null, "(", goPort(t.to.node, t.to.port), ")"),
       t.blocked ? h("p", { class: "small err" }, t.blocked) : null,
       ...(t.notes ?? []).map((n) => h("p", { class: "muted small" }, n)),
       t.paths.length > 1 ? h("div", { class: "row topo-controls" }, ...t.paths.map((_, i) => h("button", { class: "small" + (i === traceBranch ? " primary" : ""),
-        onclick: () => { traceBranch = i; draw(); renderSide(); } }, `Path ${i + 1}: via ${t.paths[i].slice(1, -1).map((x) => nodeName(x.node)).join(", ") || "direct"}`))) : null,
+        onclick: () => { traceBranch = i; draw(); renderSide(); } }, h("span", { class: "swatch", style: `background:${TRACE_COLORS[i % TRACE_COLORS.length]}` }),
+        ` Path ${i + 1}: via ${t.paths[i].filter((x) => x.role === "spine (transit)" || x.role === "border gateway" || x.role.startsWith("DCI")).map((x) => nodeName(x.node)).join(", ") || "direct"}`))) : null,
       ...p.map((hop, i) => h("div", { class: "trace-hop" + (hop.wrap ? " wrap-" + hop.wrap : "") },
         h("div", { class: "trace-hop-head" }, h("span", { class: "trace-n" }, String(i + 1)), " ", hop.node.startsWith("ext:") ? nodeName(hop.node) : goNode(hop.node),
           " ", h("span", { class: "muted small" }, hop.role), hop.wrap ? h("span", { class: "tag trace-wrap" }, WRAP[hop.wrap] ?? hop.wrap) : null),
@@ -1244,10 +1312,12 @@ export function topologyTab(ctx: TopoContext) {
   }
 
   // the trace on the drawing: the chosen path in bold with a dot running along it
+  // the trace on the drawing: every equal-cost path in its own colour with a
+  // dot running along it; the chosen one bold, on top
+  const TRACE_COLORS = ["#e0a400", "#3b7dd8", "#8e5bd0", "#2f9e6e", "#c0612b", "#d9534f"];
   function drawTrace(g: TopoGraph, linkPath: Map<string, string>, into: SVGGElement) {
     const t = trace;
-    const p = t?.paths[traceBranch];
-    if (!t || !p) return;
+    if (!t || !t.paths.length) return;
     const nums = (d: string) => (d.match(/-?\d+(\.\d+)?/g) ?? []).map(Number);
     // a link's path, turned to start at the given end
     const along = (l: TopoLink, node: string, port: string) => {
@@ -1257,20 +1327,26 @@ export function topologyTab(ctx: TopoContext) {
       const n = nums(d);
       return n.length < 8 ? d : `M${n[6]},${n[7]} C${n[4]},${n[5]} ${n[2]},${n[3]} ${n[0]},${n[1]}`;
     };
-    const segs: string[] = [];
-    const hostLink = (e: TraceEnd) => linksOf(e.node, e.port).find((l) => l.a.node.startsWith("ext:") || l.b.node.startsWith("ext:"));
-    const first = hostLink(t.from);
-    if (first) { const ext = first.a.node.startsWith("ext:") ? first.a : first.b; segs.push(along(first, ext.node, ext.port)); }
-    for (const hop of p) {
-      if (!hop.link || !hop.out) continue;
-      const l = g.links.find((x) => x.id === hop.link);
-      if (l) segs.push(along(l, hop.node, hop.out));
+    const order = t.paths.map((_, i) => i).filter((i) => i !== traceBranch).concat(traceBranch);
+    for (const i of order) {
+      const segs: string[] = [];
+      for (const hop of t.paths[i]) {
+        if (!hop.link || !hop.out) continue;
+        const l = g.links.find((x) => x.id === hop.link);
+        if (l) segs.push(along(l, hop.node, hop.out));
+      }
+      const d = segs.filter(Boolean).map((x, j) => (j === 0 ? x : x.replace(/^M/, "L"))).join(" ");
+      if (!d) continue;
+      const color = TRACE_COLORS[i % TRACE_COLORS.length];
+      const chosen = i === traceBranch;
+      const el = s("path", { class: "trace-path" + (chosen ? " sel" : ""), d, style: `stroke:${color}` },
+        s("title", {}, `Path ${i + 1}: via ${t.paths[i].filter((x) => x.role === "spine (transit)" || x.role === "border gateway").map((x) => nodeName(x.node)).join(", ") || "direct"}`));
+      el.addEventListener("click", clicked(() => { traceBranch = i; draw(); renderSide(); }));
+      into.append(el);
+      const dot = s("circle", { class: "trace-dot", r: chosen ? 6 : 4.5, style: `fill:${color}` });
+      dot.append(s("animateMotion", { dur: `${Math.max(2, segs.length * 0.8)}s`, repeatCount: "indefinite", path: d, begin: `${i * 0.35}s` }));
+      into.append(dot);
     }
-    const last = hostLink(t.to);
-    if (last) segs.push(along(last, t.to.node, t.to.port));
-    const d = segs.filter(Boolean).map((x, i) => (i === 0 ? x : x.replace(/^M/, "L"))).join(" ");
-    if (!d) return;
-    into.append(s("path", { class: "trace-path", d }));
     // the links the lab capture saw frames on: green to the destination, blue replies
     for (const [id, x] of captureByLink(g)) {
       const ld = linkPath.get(id);
@@ -1278,9 +1354,6 @@ export function topologyTab(ctx: TopoContext) {
       into.append(s("path", { class: "cap-seen" + (x.forward ? " fwd" : "") + (x.reverse ? " rev" : ""), d: ld },
         s("title", {}, `${x.frames} frames captured${x.forward ? ", towards the destination" : ""}${x.reverse ? ", replies" : ""}\n${x.samples.slice(0, 3).join("\n")}`)));
     }
-    const dot = s("circle", { class: "trace-dot", r: 6 });
-    dot.append(s("animateMotion", { dur: `${Math.max(2, segs.length)}s`, repeatCount: "indefinite", path: d }));
-    into.append(dot);
   }
 
   function extView(e: TopoExternal): Child[] {
