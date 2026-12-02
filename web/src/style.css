@@ -623,6 +623,7 @@ tr.muted td { color: var(--muted); }
 .lk-unknown .line { stroke: #9aa1ad; stroke-dasharray: 6 4; }
 /* a halo in the drawing's background: lines passing behind an address don't hide it */
 .topo-ip { fill: var(--muted); font: 9.5px var(--mono); paint-order: stroke; stroke: var(--panel); stroke-width: 3.5px; stroke-linejoin: round; }
+.topo-anchor { fill: var(--panel); stroke: var(--muted); stroke-width: 1.5px; }
 .topo-addr { fill: var(--text); opacity: .8; font: 10px var(--mono); }
 .topo-legend { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); }
 .topo-legend span { display: inline-flex; align-items: center; gap: 4px; }

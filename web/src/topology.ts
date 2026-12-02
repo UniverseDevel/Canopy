@@ -51,7 +51,7 @@ function s<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, s
 // Roles in drawing order, top to bottom; unknown roles go below them.
 // More than CROWD neighbors on the same switches are one box until opened;
 // opened, they wrap in rows of COLS.
-const CROWD = 8, COLS = 8, WRAP_GAP = 18;
+const CROWD = 8, COLS = 8, WRAP_GAP = 40, HGAP = 26;
 // left to right: card width, port pitch along a side, gap between groups;
 // a card's text: line height and character width
 const CARD_W = 240, PSTEP = 24, GROUP_GAP = 60, LINE_H = 14, CH = 6.3;
@@ -471,6 +471,11 @@ export function topologyTab(ctx: TopoContext) {
   let crowdIds: string[] = [];
   // the direction drawn last (link curves and arcs follow it)
   let lrNow = false;
+  // the boxes drawn last, which lines go around
+  let obstacles: Placed[] = [];
+  // where a node's lines without a port (sessions, tunnels, a link to a port
+  // nobody knows) meet it: one point on the side facing the other end
+  let anchorFor: (me: string, other: string) => PortAt | null = () => null;
 
   // ----- layout and drawing -----
   const label = (d: TopoDevice, key: string) => (key ? d.labels?.[key] ?? "" : "");
@@ -634,6 +639,21 @@ export function topologyTab(ctx: TopoContext) {
     for (const l of g.links) { portPeer.set(l.a.node + "|" + l.a.port, l.b.node); portPeer.set(l.b.node + "|" + l.b.port, l.a.node); }
     const towardLower = (d: TopoDevice, port: string) => { const p = portPeer.get(d.id + "|" + port); return p !== undefined && nodeTier(p) < tierOf(d); };
     const portsOf = (d: TopoDevice) => d.ports.filter((pt) => shown(pt, linkedPorts, d) && !bundled.has(d.id + "|" + pt.name));
+    // the side a node's lines without a port leave from, like its ports: up
+    // (left) towards a lower tier, down (right) otherwise
+    const sideTo = (me: string, other: string) => (nodeTier(other) < nodeTier(me) ? -1 : 1);
+    // devices with such lines in this layer get a point for them on that side,
+    // in the middle of its ports
+    const portless: [string, string][] = [
+      ...(lay === "underlay" ? g.sessions.filter((x) => x.proto === "bgp" && !overlaySess(x)) : lay === "overlay" ? g.sessions.filter(overlaySess) : [])
+        .map((x): [string, string] => [x.a.node, x.b.node]),
+      ...(lay === "overlay" ? tunnels(g).map((t): [string, string] => [t.a, t.b]) : []),
+      ...g.links.filter((l) => [l.a, l.b].some((e) => { const d = devById.get(e.node); return d && !d.ports.some((pt) => pt.name === e.port); }))
+        .map((l): [string, string] => [l.a.node, l.b.node]),
+    ];
+    const anchorSides = new Map<string, Set<number>>();
+    for (const [a, b] of portless) for (const [me, o] of [[a, b], [b, a]]) if (devById.has(me)) (anchorSides.get(me) ?? anchorSides.set(me, new Set()).get(me)!).add(sideTo(me, o));
+    const anchors = (d: TopoDevice, side: number) => (anchorSides.get(d.id)?.has(side) ? 1 : 0);
     const subText = (d: TopoDevice) => [isBgw(d) ? "BGW" : label(d, rk), d.model || shortProvider(d.provider ?? "")].filter(Boolean).join(" · ");
     const linesOf = new Map(g.devices.map((d) => [d.id, cardLines(d, linkedPorts)]));
     const keyW = (d: TopoDevice) => Math.max(0, ...linesOf.get(d.id)!.filter((l) => l.v).map((l) => l.k.length));
@@ -643,8 +663,12 @@ export function topologyTab(ctx: TopoContext) {
       return 28 + Math.max((d.name.length + 3) * 7.4, subText(d).length * CH, line * CH) + (lr ? 24 : 0);
     };
     const linesH = (d: TopoDevice) => 50 + linesOf.get(d.id)!.length * LINE_H + 8;
-    const sideCount = (d: TopoDevice) => { const ps = portsOf(d); const lo = ps.filter((pt) => towardLower(d, pt.name)).length; return Math.max(lo, ps.length - lo + bundlesOf(d).length); };
-    const wOf = new Map(g.devices.map((d) => [d.id, lr ? Math.max(CARD_W, textW(d)) : Math.max(BOX_MIN, (portsOf(d).length + 2 * bundlesOf(d).length) * pw + 20, textW(d))]));
+    const sideCount = (d: TopoDevice) => {
+      const ps = portsOf(d); const lo = ps.filter((pt) => towardLower(d, pt.name)).length;
+      return Math.max(lo + anchors(d, -1), ps.length - lo + bundlesOf(d).length + anchors(d, 1));
+    };
+    const wOf = new Map(g.devices.map((d) => [d.id, lr ? Math.max(CARD_W, textW(d))
+      : Math.max(BOX_MIN, (portsOf(d).length + 2 * bundlesOf(d).length + anchors(d, -1) + anchors(d, 1)) * pw + 20, textW(d))]));
     const hOf = new Map(g.devices.map((d) => [d.id, lr ? Math.max(BOX_H, linesH(d), sideCount(d) * PSTEP + 16) : Math.max(BOX_H, linesH(d))]));
     const boxW = (d: TopoDevice) => wOf.get(d.id)!, boxH = (d: TopoDevice) => hOf.get(d.id)!;
     const EXT = lr ? { w: 170, h: 44 } : { w: 150, h: BOX_H };
@@ -697,7 +721,7 @@ export function topologyTab(ctx: TopoContext) {
         const rowW = ts.map((t) => rows.get(t)!.reduce((w, d) => w + boxW(d) + 30, -30));
         // hosts under their leaves: the group is at least as wide as they are
         const ids = new Set(devs.map((d) => d.id));
-        const hostW = [...hostItems].filter(([k]) => k.split(",").some((d) => ids.has(d))).reduce((w, [, it]) => w + Math.min(it.length, COLS) * 146, 0) - 16;
+        const hostW = [...hostItems].filter(([k]) => k.split(",").some((d) => ids.has(d))).reduce((w, [, it]) => w + Math.min(it.length, COLS) * (130 + HGAP), 0) - HGAP;
         const gw = Math.max(...rowW, hostW) + GROUP_PAD * 2;
         ts.forEach((t, ti) => {
           // border, aggregation, leaf, ToR from left to right, each by name
@@ -722,7 +746,7 @@ export function topologyTab(ctx: TopoContext) {
         const es = under.get(k)!;
         const cx = centre(k.split(","));
         if (Number.isNaN(cx) || es.every((e) => hiddenIn.has(e.id))) continue;
-        const w = 130, gap = 16, cols = Math.min(items.length, COLS), span = cols * w + (cols - 1) * gap;
+        const w = 130, gap = HGAP, cols = Math.min(items.length, COLS), span = cols * w + (cols - 1) * gap;
         items.forEach((it, i) => {
           const p = { x: cx - span / 2 + (i % COLS) * (w + gap), y: tierY(4) + Math.floor(i / COLS) * (BOX_H + WRAP_GAP), w, h: BOX_H };
           pos.set(it.id, p);
@@ -745,7 +769,7 @@ export function topologyTab(ctx: TopoContext) {
       // each row of hosts on its own: rows don't push each other sideways
       const byRow = new Map<number, Placed[]>();
       for (const p of new Set(hostRow)) (byRow.get(p.y) ?? byRow.set(p.y, []).get(p.y)!).push(p);
-      for (const row of byRow.values()) spread(row, 16);
+      for (const row of byRow.values()) spread(row, HGAP);
     } else {
       // ----- left to right -----
       const colGap = ipChk.checked ? 300 : 170;
@@ -845,6 +869,9 @@ export function topologyTab(ctx: TopoContext) {
     }
 
     const portPos = new Map<string, PortAt>();
+    // the devices' points for lines without a port: "device|side"
+    const anchorPt = new Map<string, PortAt>();
+    obstacles = [];
 
     // group frames
     for (const gb of groupBox) {
@@ -857,6 +884,7 @@ export function topologyTab(ctx: TopoContext) {
         const devs = groups.get(gb.name) ?? [];
         const ready = devs.filter((d) => d.ready === "True").length;
         const p = pos.get("grp:" + gb.name)!;
+        obstacles.push(p);
         const drift = devs.reduce((n, d) => n + (deviceCmp(d)?.fail ?? 0), 0);
         const node = s("g", { class: "topo-dev topo-gnode" + (devs.some((d) => hl?.nodes.has(d.id)) ? " hl" : "") + (ready < devs.length ? " notready" : "") },
           s("title", {}, `${gb.name}: ${devs.map((d) => d.name).join(", ")}\nClick to expand`),
@@ -869,7 +897,9 @@ export function topologyTab(ctx: TopoContext) {
     }
 
     // where a port's link leaves: along its side, ordered like what it leads to
-    type Slot = { port?: TopoPort; crowd?: Crowd };
+    type Slot = { port?: TopoPort; crowd?: Crowd; anchor?: boolean };
+    const anchorEl = (x: number, y: number) => s("circle", { class: "topo-anchor", cx: x, cy: y, r: 4 },
+      s("title", {}, "Sessions, tunnels and links without a known port meet the device here"));
     const slotAt = (d: TopoDevice, sl: Slot) => {
       const peer = sl.crowd ? sl.crowd.id : portPeer.get(d.id + "|" + sl.port!.name);
       const q = peer ? pos.get(peer) : undefined;
@@ -891,6 +921,7 @@ export function topologyTab(ctx: TopoContext) {
     for (const d of g.devices) {
       if (hiddenIn.has(d.id)) continue;
       const p = pos.get(d.id)!;
+      obstacles.push(p);
       const gEl = s("g", { class: "topo-dev" + (isSel("device", d.id) ? " sel" : "") + hlClass("nodes", d.id) + (isNew("dev:" + d.id) ? " chg" : "") + (d.ready === "True" ? "" : " notready") });
       gEl.addEventListener("click", clicked(() => select({ t: "device", id: d.id })));
       const title = s("title", {}, `${d.name}\n${[d.manufacturer, d.model].filter(Boolean).join(" ")} ${d.firmware ?? ""}\nReady: ${d.ready}${d.paused ? " (paused)" : ""}`);
@@ -916,7 +947,10 @@ export function topologyTab(ctx: TopoContext) {
       const lo: Slot[] = [], hi: Slot[] = [];
       for (const pt of portsOf(d)) (towardLower(d, pt.name) ? lo : hi).push({ port: pt });
       for (const c of bundlesOf(d)) hi.push({ crowd: c });
-      for (const [list, low] of [[order(d, lo), true], [order(d, hi), false]] as const) {
+      for (const [sorted, low] of [[order(d, lo), true], [order(d, hi), false]] as const) {
+        // the point for lines without a port: in the middle of the side
+        const list: Slot[] = anchors(d, low ? -1 : 1) ? [...sorted.slice(0, sorted.length >> 1), { anchor: true }, ...sorted.slice(sorted.length >> 1)] : sorted;
+        const sd = low ? -1 : 1;
         if (!lr) {
           const edge = low ? "top" : "bottom";
           const span = list.reduce((w, sl) => w + (sl.crowd ? 2 * pw : pw), 0);
@@ -924,7 +958,12 @@ export function topologyTab(ctx: TopoContext) {
           const py = low ? p.y - PH / 2 : p.y + p.h - PH / 2;
           const at = (x: number): PortAt => ({ x, y: low ? py : py + PH, dx: 0, dy: low ? -1 : 1 });
           for (const sl of list) {
-            if (sl.port) {
+            if (sl.anchor) {
+              const ay = low ? p.y : p.y + p.h;
+              gEl.append(anchorEl(px + PORT_W / 2, ay));
+              anchorPt.set(d.id + "|" + sd, { x: px + PORT_W / 2, y: ay + sd * 4, dx: 0, dy: sd });
+              px += pw;
+            } else if (sl.port) {
               portPos.set(d.id + "|" + sl.port.name, at(px + PORT_W / 2));
               gEl.append(portEl(d, sl.port, px, py, edge));
               px += pw;
@@ -941,7 +980,11 @@ export function topologyTab(ctx: TopoContext) {
           const px = (low ? p.x : p.x + p.w) - PORT_W / 2;
           const at = (y: number): PortAt => ({ x: low ? px : px + PORT_W, y, dx: low ? -1 : 1, dy: 0 });
           for (const sl of list) {
-            if (sl.port) {
+            if (sl.anchor) {
+              const ax = low ? p.x : p.x + p.w;
+              gEl.append(anchorEl(ax, py + PH / 2));
+              anchorPt.set(d.id + "|" + sd, { x: ax + sd * 4, y: py + PH / 2, dx: sd, dy: 0 });
+            } else if (sl.port) {
               portPos.set(d.id + "|" + sl.port.name, at(py + PH / 2));
               gEl.append(portEl(d, sl.port, px, py, edge));
             } else {
@@ -963,7 +1006,9 @@ export function topologyTab(ctx: TopoContext) {
     // where a neighbor's links meet it: on the side facing what it links to
     const centreX = (ids: string[]) => { const ps = ids.map((id) => pos.get(id)).filter((q): q is Placed => !!q); return ps.length ? ps.reduce((s, q) => s + q.x + q.w / 2, 0) / ps.length : 0; };
     const centreY = (ids: string[]) => { const ps = ids.map((id) => pos.get(id)).filter((q): q is Placed => !!q); return ps.length ? ps.reduce((s, q) => s + q.y + q.h / 2, 0) / ps.length : 0; };
-    const facing = (p: Placed, ids: string[]) => lr ? (centreX(ids) < p.x + p.w / 2 ? -1 : 1) : (centreY(ids) < p.y + p.h / 2 ? -1 : 1);
+    // (what is in its own column, row: down, right, like a switch's ports to
+    // its own tier)
+    const facing = (p: Placed, ids: string[]) => ((lr ? centreX(ids) < p.x : centreY(ids) < p.y) ? -1 : 1);
     const pinsAt = (p: Placed, side: number, i: number, n: number): PortAt => lr
       ? { x: side < 0 ? p.x : p.x + p.w, y: p.y + ((i + 0.5) * p.h) / n, dx: side, dy: 0 }
       : { x: p.x + 12 + ((i + 0.5) * (p.w - 24)) / n, y: side < 0 ? p.y : p.y + p.h, dx: 0, dy: side };
@@ -973,6 +1018,7 @@ export function topologyTab(ctx: TopoContext) {
       if (hiddenIn.has(e.id) || offLayer(e)) continue;
       const p = pos.get(e.id);
       if (!p) continue;
+      obstacles.push(p);
       const gEl = s("g", { class: "topo-dev ext" + (isSel("ext", e.id) ? " sel" : "") + hlClass("nodes", e.id) });
       gEl.addEventListener("click", clicked(() => select({ t: "ext", id: e.id })));
       gEl.append(s("title", {}, `${e.name}: not a Device in this cluster${e.chassisId ? "\nchassis " + e.chassisId : ""}`),
@@ -989,6 +1035,7 @@ export function topologyTab(ctx: TopoContext) {
     for (const c of crowds) {
       if (!c.members.some((e) => hiddenIn.get(e.id) === c.id)) continue; // in a collapsed group
       const p = pos.get(c.id)!;
+      obstacles.push(p);
       const on = c.key.split(",").map((id) => devById.get(id)?.name ?? id).join(", ");
       const what = c.mac ? "neighbors LLDP knows only by MAC address" : "neighbors";
       const gEl = s("g", { class: "topo-dev ext crowd" + (c.members.some((e) => hl?.nodes.has(e.id)) ? " hl" : "") });
@@ -1009,6 +1056,17 @@ export function topologyTab(ctx: TopoContext) {
       layer.append(t);
     }
 
+    // a node's point for lines without a port: a device's marked one, else
+    // the middle of its box's side (a neighbor, a collapsed group)
+    anchorFor = (me, other) => {
+      const side = sideTo(me, other);
+      const at = anchorPt.get(me + "|" + side);
+      if (at) return at;
+      const p = pos.get(me);
+      if (!p) return null;
+      return lr ? { x: side < 0 ? p.x : p.x + p.w, y: p.y + p.h / 2, dx: side, dy: 0 } : { x: p.x + p.w / 2, y: side < 0 ? p.y : p.y + p.h, dx: 0, dy: side };
+    };
+
     // links, under the devices; faint under the routing and overlay layers
     const linkLayer = s("g", { class: "topo-links" + (lay === "physical" ? "" : " faint") });
     const linkPath = new Map<string, string>();
@@ -1023,9 +1081,9 @@ export function topologyTab(ctx: TopoContext) {
       const [dev, cid] = [k.slice(0, k.indexOf("|")), k.slice(k.indexOf("|") + 1)];
       const first = ls[0];
       const devEnd = crowdOfMember.has(first.a.node) ? first.b : first.a;
-      const a = endPoint(devEnd, pos, portPos), cp = pos.get(cid);
+      const a = endPoint(devEnd, cid, pos, portPos), cp = pos.get(cid);
       if (!a || !cp) continue;
-      const d = curve(a, pinsAt(cp, -1, 0, 1));
+      const d = route(a, pinsAt(cp, -1, 0, 1));
       const count = new Map<string, number>();
       for (const l of ls) count.set(l.state, (count.get(l.state) ?? 0) + 1);
       const main = [...count].sort((x, y) => y[1] - x[1])[0][0];
@@ -1037,9 +1095,9 @@ export function topologyTab(ctx: TopoContext) {
     for (const l of g.links) {
       if (inside(l.a.node, l.b.node)) continue;
       if (bundled.has(l.a.node + "|" + l.a.port) && hiddenIn.has(l.b.node) || bundled.has(l.b.node + "|" + l.b.port) && hiddenIn.has(l.a.node)) continue;
-      const a = endPoint(l.a, pos, portPos), b = endPoint(l.b, pos, portPos);
+      const a = endPoint(l.a, l.b.node, pos, portPos), b = endPoint(l.b, l.a.node, pos, portPos);
       if (!a || !b) continue;
-      const d = curve(a, b);
+      const d = route(a, b);
       linkPath.set(l.id, d);
       const gEl = s("g", { class: "topo-link lk-" + l.state + (isSel("link", l.id) ? " sel" : "") + hlClass("links", l.id) + (isNew("link:" + l.id) ? " chg" : "") });
       gEl.addEventListener("click", clicked(() => select({ t: "link", id: l.id })));
@@ -1056,9 +1114,97 @@ export function topologyTab(ctx: TopoContext) {
     if (!fitted) fit();
   }
 
-  // a link's curve: it leaves each end straight out of its side
-  function curve(a: PortAt, b: PortAt) {
-    const k = Math.max(40, (lrNow ? Math.abs(b.x - a.x) : Math.abs(b.y - a.y)) / 2);
+  // A line between two ends: it leaves each straight out of its side.
+  // Facing each other, it runs the short way, through the gaps of any column
+  // (row) of boxes in between. Out of the same side (two cards in one column),
+  // it loops just past everything between them. Otherwise an S.
+  function route(a: PortAt, b: PortAt): string {
+    const lr = lrNow;
+    const M = (p: { x: number; y: number }) => (lr ? p.x : p.y), C = (p: { x: number; y: number }) => (lr ? p.y : p.x);
+    const pt = (m: number, c: number) => (lr ? `${m},${c}` : `${c},${m}`);
+    const span = (p: Placed): [number, number] => (lr ? [p.x, p.x + p.w] : [p.y, p.y + p.h]);
+    const across = (p: Placed): [number, number] => (lr ? [p.y, p.y + p.h] : [p.x, p.x + p.w]);
+    const da = lr ? a.dx : a.dy, db = lr ? b.dx : b.dy;
+    const near = (p: Placed, q: PortAt) => q.x >= p.x - PORT_W && q.x <= p.x + p.w + PORT_W && q.y >= p.y - PORT_W && q.y <= p.y + p.h + PORT_W;
+    const others = obstacles.filter((p) => !near(p, a) && !near(p, b));
+    const dir = Math.sign(M(b) - M(a));
+    if (dir && da === dir && db === -dir) {
+      const [cl0, ch0] = [Math.min(C(a), C(b)), Math.max(C(a), C(b))];
+      // wider cards in an end's own column, level with the way to the other
+      // end: the line runs straight past them, out of (into) the column
+      const reach = (q: PortAt, out: number) => {
+        let edge = M(q);
+        for (const p of others) {
+          const [s, e] = span(p), [cs, ce] = across(p);
+          if (s < M(q) && e > M(q) && ce > cl0 && cs < ch0) edge = out > 0 ? Math.max(edge, e + 8) : Math.min(edge, s - 8);
+        }
+        return edge;
+      };
+      let ea = reach(a, dir), eb = reach(b, -dir);
+      if ((eb - ea) * dir < 20) [ea, eb] = [M(a), M(b)];
+      const [lo, hi] = [Math.min(ea, eb), Math.max(ea, eb)];
+      // the boxes in between, in bands (columns left to right, rows top down)
+      const inside = others.filter((p) => { const [s, e] = span(p); return s > lo && e < hi; }).sort((p, q) => span(p)[0] - span(q)[0]);
+      const bands: { s: number; e: number; boxes: Placed[] }[] = [];
+      for (const p of inside) {
+        const [s, e] = span(p), last = bands[bands.length - 1];
+        if (last && s < last.e) { last.e = Math.max(last.e, e); last.boxes.push(p); } else bands.push({ s, e, boxes: [p] });
+      }
+      if (dir < 0) bands.reverse();
+      // the points it passes; "line": straight from the one before
+      const pts: { m: number; c: number; line?: boolean }[] = [{ m: M(a), c: C(a) }];
+      if (ea !== M(a)) pts.push({ m: ea, c: C(a), line: true });
+      for (const bd of bands) {
+        const cur = pts[pts.length - 1];
+        // where the curve from here on is at m: it leaves and arrives level,
+        // so it turns mostly in the middle
+        const at = (m: number) => { const u = Math.min(1, Math.max(0, (m - cur.m) / (eb - cur.m))); return cur.c + (C(b) - cur.c) * u * u * (3 - 2 * u); };
+        const [m1, m2] = dir > 0 ? [bd.s, bd.e] : [bd.e, bd.s];
+        const c1 = at(m1), c2 = at(m2), cl = Math.min(c1, c2), ch = Math.max(c1, c2);
+        const blocked = bd.boxes.map(across).map(([s, e]) => [s - 6, e + 6] as [number, number]).sort((x, y) => x[0] - y[0]);
+        if (!blocked.some(([s, e]) => e > cl && s < ch)) continue;
+        // through the gap nearest the curve, kept in order with the others
+        const gaps: [number, number][] = [];
+        let from = -Infinity;
+        for (const [s, e] of blocked) { if (s > from) gaps.push([from, s]); from = Math.max(from, e); }
+        gaps.push([from, Infinity]);
+        const want = at((m1 + m2) / 2);
+        const c = gaps.map(([s, e]) => Math.min(Math.max(want, s), e)).sort((x, y) => Math.abs(x - want) - Math.abs(y - want))[0];
+        pts.push({ m: m1 - dir * 8, c }, { m: m2 + dir * 8, c, line: true });
+      }
+      if (eb !== M(b)) pts.push({ m: eb, c: C(b) });
+      pts.push({ m: M(b), c: C(b), line: eb !== M(b) });
+      let d = `M${pt(pts[0].m, pts[0].c)}`;
+      for (let i = 1; i < pts.length; i++) {
+        const p = pts[i - 1], q = pts[i];
+        if (q.line) { d += ` L${pt(q.m, q.c)}`; continue; }
+        const k = Math.max(i === 1 || i === pts.length - 1 ? 30 : 10, Math.abs(q.m - p.m) / 2);
+        d += ` C${pt(p.m + dir * k, p.c)} ${pt(q.m - dir * k, q.c)} ${pt(q.m, q.c)}`;
+      }
+      return d;
+    }
+    if (da && da === db) {
+      // a loop out of the shared side, past every box between the two
+      const [cl, ch] = [Math.min(C(a), C(b)), Math.max(C(a), C(b))];
+      let edge = da > 0 ? Math.max(M(a), M(b)) : Math.min(M(a), M(b));
+      // what sticks out past the edge between them (a wider card in the
+      // column), not a column further out
+      const between = others.filter((p) => { const [cs, ce] = across(p); return ce > cl && cs < ch; });
+      for (let moved = true; moved; ) {
+        moved = false;
+        for (const p of between) {
+          const [s, e] = span(p);
+          if (da > 0 && s < edge && e + 4 > edge) { edge = e + 4; moved = true; }
+          if (da < 0 && e > edge && s - 4 < edge) { edge = s - 4; moved = true; }
+        }
+      }
+      // the curve reaches 3/4 of the way to its control points
+      const k = 20 + Math.min(40, (ch - cl) * 0.05);
+      const from = da > 0 ? Math.max(M(a), M(b)) : Math.min(M(a), M(b));
+      const m = from + (edge + da * k - from) / 0.75;
+      return `M${a.x},${a.y} C${pt(m, C(a))} ${pt(m, C(b))} ${b.x},${b.y}`;
+    }
+    const k = Math.max(40, Math.abs(M(b) - M(a)) / 2);
     return `M${a.x},${a.y} C${a.x + a.dx * k},${a.y + a.dy * k} ${b.x + b.dx * k},${b.y + b.dy * k} ${b.x},${b.y}`;
   }
 
@@ -1092,43 +1238,13 @@ export function topologyTab(ctx: TopoContext) {
     }
   }
 
-  // arcs between device boxes: each end gets its own slot along the box edge,
-  // so several sessions from one device don't start at one point
-  function arcs<T extends { id: string; a: string; b: string }>(items: T[], placed: Map<string, Placed>) {
-    // worked out top down; left to right is the same with x and y swapped
-    const pos = new Map([...placed].map(([k, p]) => [k, lrNow ? { x: p.y, y: p.x, w: p.h, h: p.w } : p]));
-    const P = (x: number, y: number) => (lrNow ? `${y},${x}` : `${x},${y}`);
-    const ends = new Map<string, { key: string; other: number }[]>();
-    for (const it of items) {
-      const pa = pos.get(it.a), pb = pos.get(it.b);
-      if (!pa || !pb) continue;
-      (ends.get(it.a) ?? ends.set(it.a, []).get(it.a)!).push({ key: it.id, other: pb.x + pb.w / 2 });
-      (ends.get(it.b) ?? ends.set(it.b, []).get(it.b)!).push({ key: it.id, other: pa.x + pa.w / 2 });
-    }
-    const slot = (node: string, key: string) => {
-      const es = ends.get(node)!.sort((x, y) => x.other - y.other);
-      const i = es.findIndex((e) => e.key === key), p = pos.get(node)!;
-      return p.x + p.w * (0.15 + 0.7 * (i + 0.5) / es.length);
-    };
+  // lines between nodes without ports (sessions, tunnels): from each node's
+  // point on the side facing the other, the short way around the boxes
+  function arcs<T extends { id: string; a: string; b: string }>(items: T[]) {
     const out = new Map<string, string>();
     for (const it of items) {
-      const pa = pos.get(it.a), pb = pos.get(it.b);
-      if (!pa || !pb) continue;
-      const xa = slot(it.a, it.id), xb = slot(it.b, it.id);
-      if (pa.y < pb.y + pb.h && pb.y < pa.y + pa.h) {
-        // same row (left to right: column; cards there are centred, so of
-        // different widths they start at different places): around the
-        // outside, past the nearer edge of both, never through the cards
-        // between them. Left to right, a long one stays in the gap before
-        // the next column.
-        const lift = Math.min(lrNow ? 150 : Infinity, 70 + Math.abs(xa - xb) * 0.15);
-        const top = Math.min(pa.y, pb.y) - lift;
-        out.set(it.id, `M${P(xa, pa.y)} C${P(xa, top)} ${P(xb, top)} ${P(xb, pb.y)}`);
-      } else {
-        const [hi, lo, xh, xl] = pa.y < pb.y ? [pa, pb, xa, xb] : [pb, pa, xb, xa];
-        const y1 = hi.y + hi.h, y2 = lo.y, dy = (y2 - y1) / 2;
-        out.set(it.id, `M${P(xh, y1)} C${P(xh, y1 + dy)} ${P(xl, y2 - dy)} ${P(xl, y2)}`);
-      }
+      const a = anchorFor(it.a, it.b), b = anchorFor(it.b, it.a);
+      if (a && b) out.set(it.id, route(a, b));
     }
     return out;
   }
@@ -1148,7 +1264,7 @@ export function topologyTab(ctx: TopoContext) {
 
   function drawBGP(bgp: TopoSession[], pos: Map<string, Placed>, into: SVGGElement) {
     bgp = bgp.filter((x) => !inside(x.a.node, x.b.node));
-    const paths = arcs(bgp.map((x) => ({ id: x.id, a: x.a.node, b: x.b.node })), pos);
+    const paths = arcs(bgp.map((x) => ({ id: x.id, a: x.a.node, b: x.b.node })));
     for (const x of bgp) { const d = paths.get(x.id); if (d) into.append(sessEl(x, d)); }
   }
 
@@ -1164,7 +1280,7 @@ export function topologyTab(ctx: TopoContext) {
     // the control plane: EVPN sessions, under the tunnels
     drawBGP(g.sessions.filter(overlaySess), pos, into);
     const ts = tunnels(g).filter((t) => !inside(t.a, t.b));
-    const paths = arcs(ts, pos);
+    const paths = arcs(ts);
     for (const t of ts) {
       const d = paths.get(t.id);
       if (!d) continue;
@@ -1212,13 +1328,14 @@ export function topologyTab(ctx: TopoContext) {
       ...(f.ipv4 ?? []), f.ready !== "True" && f.reason ? `not ready: ${f.reason}` : ""].filter(Boolean).join("\n");
   }
 
-  function endPoint(e: { node: string; port: string }, pos: Map<string, Placed>, portPos: Map<string, PortAt>): PortAt | null {
+  function endPoint(e: { node: string; port: string }, other: string, pos: Map<string, Placed>, portPos: Map<string, PortAt>): PortAt | null {
     const pp = portPos.get(e.node + "|" + e.port);
     const box = pos.get(e.node);
     if (!box) return null;
     if (pp) return pp;
-    // a node in a collapsed group: its box's far side
-    return lrNow ? { x: box.x + box.w, y: box.y + box.h / 2, dx: 1, dy: 0 } : { x: box.x + box.w / 2, y: box.y + box.h, dx: 0, dy: 1 };
+    // no port drawn for it (unknown, or the node is in a collapsed group):
+    // the node's point on the side facing the other end
+    return anchorFor(e.node, other);
   }
 
   function fit() {
