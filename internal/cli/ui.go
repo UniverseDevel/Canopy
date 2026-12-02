@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"os"
 	"os/signal"
 	"syscall"
 
@@ -31,11 +32,16 @@ func newUICmd(g *globals) *cobra.Command {
 				}
 			}
 			srv, err := web.New(svc, g.log, listen)
-			if err == nil {
-				srv.OpDefaults = op
-			}
 			if err != nil {
 				return err
+			}
+			srv.OpDefaults = op
+			// a fixed token from the environment (not a flag: arguments show
+			// in the process list), for a URL that survives restarts
+			if t := os.Getenv("CANOPY_UI_TOKEN"); t != "" {
+				if err := srv.SetToken(t); err != nil {
+					return err
+				}
 			}
 			ctx, stop := signal.NotifyContext(ctx(cmd), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()

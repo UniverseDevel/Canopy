@@ -65,6 +65,19 @@ func New(svc *app.Service, log *slog.Logger, addr string) (*Server, error) {
 	return s, nil
 }
 
+// minTokenLen is the shortest token SetToken accepts.
+const minTokenLen = 16
+
+// SetToken replaces the random token with a fixed one, so the URL stays the
+// same across restarts (a bookmark, a service that restarts after a build).
+func (s *Server) SetToken(t string) error {
+	if len(t) < minTokenLen || strings.ContainsAny(t, " \t\r\n&#?/%+") {
+		return apperr.New(apperr.ClassUsage, apperr.CodeUsage, "the UI token needs at least %d characters and no spaces or URL delimiters", minTokenLen)
+	}
+	s.token = t
+	return nil
+}
+
 // URL is the address to open, including the token.
 func (s *Server) URL() string {
 	return "http://" + s.ln.Addr().String() + "/?token=" + s.token
