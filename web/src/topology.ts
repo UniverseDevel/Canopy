@@ -4,7 +4,7 @@
 // resources responsible for it. Read-only: the data is the cluster's (Device
 // status, Interface status and labels); no device is contacted.
 
-import { EditResult, ObjRef, opApi, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
+import { api, ApiError, EditResult, ObjRef, opApi, TraceEnd, TraceResult, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
 import { append, clear, h, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
@@ -14,6 +14,20 @@ import { shortProvider } from "./operator";
 export interface TopoContext {
   options(): OpOptions;
   openDevice(namespace: string, name: string): void; // select it in the cluster list, show Resources
+  session(namespace: string, name: string): Promise<string>; // a gNMI session to the Device (connects read-only when needed)
+  groupingChanged?(): void; // the group label changed: the cluster list regroups
+}
+
+// The comparison with the devices (phase 5): every object on a Device run
+// through Verify, which reads over gNMI the leaves the object's provider
+// writes and compares them with the spec.
+interface Compared {
+  verdict: string; // pass, fail, unknown; na: the provider has no fixture for the kind; error: couldn't check
+  detail: string;
+  ok: number; total: number;
+  leaves: { path: string; expected?: unknown; actual?: unknown; status: string }[];
+  spec: string; // the spec compared, to tell when it changed since
+  at: Date;
 }
 
 const store = {
@@ -58,7 +72,7 @@ const TUN_TEXT: Record<string, string> = {
 type Layer = "physical" | "routing" | "overlay";
 type Sel = { t: "cluster" } | { t: "device"; id: string } | { t: "port"; dev: string; port: string } | { t: "link"; id: string }
   | { t: "ext"; id: string } | { t: "res"; id: string } | { t: "kind"; kind: string }
-  | { t: "sess"; id: string } | { t: "seg"; id: string } | { t: "tun"; id: string };
+  | { t: "sess"; id: string } | { t: "seg"; id: string } | { t: "tun"; id: string } | { t: "trace" };
 
 // a VXLAN tunnel between two VTEPs, for every segment both take part in
 interface Tunnel { id: string; a: string; b: string; vnis: number[]; state: string; kind: string }
@@ -98,7 +112,7 @@ export function topologyTab(ctx: TopoContext) {
   vniSel.addEventListener("change", () => { store.set("vni", vniSel.value); draw(); });
   const status = h("span", { class: "muted small" });
   for (const [el, k] of [[groupKey, "groupKey"], [roleKey, "roleKey"], [bgwKey, "bgwKey"]] as const) {
-    el.addEventListener("change", () => { store.set(k, el.value.trim()); fitted = false; draw(); });
+    el.addEventListener("change", () => { store.set(k, el.value.trim()); fitted = false; draw(); if (k === "groupKey") ctx.groupingChanged?.(); });
   }
   unusedChk.addEventListener("change", () => { store.set("unused", unusedChk.checked ? "1" : "0"); draw(); });
   ipChk.addEventListener("change", () => { store.set("ips", ipChk.checked ? "1" : "0"); draw(); });
@@ -116,7 +130,10 @@ export function topologyTab(ctx: TopoContext) {
     h("label", { class: "check small", title: "Reload every 10 seconds while this tab is open; changes are highlighted" }, liveChk, "Live"),
     h("button", { class: "small icon", title: "Reload now", onclick: () => load() }, "↻"),
     h("button", { class: "small", title: "Fit the drawing into the view", onclick: () => { fitted = false; fit(); } }, "Fit"),
-    h("span", { class: "grow" }), status, help("topology"));
+    h("span", { class: "grow" }), help("topology"));
+  // the status sits over the drawing, so its text changing never moves the
+  // layout (a wrapping toolbar would otherwise push the drawing up and down)
+  status.classList.add("topo-status");
 
   // ----- canvas -----
   const svg = s("svg", { class: "topo-svg" });
@@ -163,7 +180,7 @@ export function topologyTab(ctx: TopoContext) {
     side, changesBox);
 
   const el = h("div", { class: "topology op-split" },
-    h("div", { class: "topo-main" }, toolbar, h("div", { class: "topo-stage" }, canvas, empty), legend),
+    h("div", { class: "topo-main" }, toolbar, h("div", { class: "topo-stage" }, canvas, empty, status), legend),
     aside);
 
   // pan and zoom
@@ -197,7 +214,8 @@ export function topologyTab(ctx: TopoContext) {
   async function load() {
     if (loading) return;
     loading = true;
-    status.textContent = graph ? "Refreshing…" : "Loading…";
+    if (!graph) status.textContent = "Loading…";
+    status.classList.add("busy");
     try {
       const r = await opApi.topology(ctx.options());
       context = r.context;
@@ -213,6 +231,7 @@ export function topologyTab(ctx: TopoContext) {
       else toast("Topology: " + errText(e), "err");
     } finally {
       loading = false;
+      status.classList.remove("busy");
       schedule();
     }
   }
@@ -233,6 +252,8 @@ export function topologyTab(ctx: TopoContext) {
     if (!store.get("groupKey") && !groupKey.value) {
       const guess = [...keys].find((k) => /(^|\/)(site|az|zone|pod)$/.test(k)) ?? (keys.has("topology.kubernetes.io/zone") ? "topology.kubernetes.io/zone" : "");
       groupKey.value = guess;
+      // saved, so the cluster list groups the same way
+      if (guess) { store.set("groupKey", guess); ctx.groupingChanged?.(); }
     }
     if (!store.get("bgwKey") && !bgwKey.value) bgwKey.value = [...keys].find((k) => /(^|\/)bgw$/.test(k)) ?? "";
     // segments offered in the VNI picker
@@ -440,6 +461,11 @@ export function topologyTab(ctx: TopoContext) {
         s("text", { class: "topo-name", x: p.x + 22, y: p.y + 22 }, d.name + (d.paused ? " ⏸" : "")),
         s("text", { class: "topo-sub", x: p.x + 12, y: p.y + 38 }, [bgw ? "BGW" : label(d, rk), d.model || shortProvider(d.provider ?? "")].filter(Boolean).join(" · ")),
         s("text", { class: "topo-sub" + (lay === "physical" ? "" : " layer-sub"), x: p.x + 12, y: p.y + 52 }, clip(subLine(d, linkedPorts), Math.floor((p.w - 20) / 6))));
+      // comparison with the device: a summary in the box's corner
+      const cmp = deviceCmp(d);
+      if (comparing.has(d.id)) gEl.append(s("text", { class: "topo-cmp busy", x: p.x + p.w - 8, y: p.y + 18, "text-anchor": "end" }, "comparing…"));
+      else if (cmp) gEl.append(s("text", { class: "topo-cmp" + (cmp.fail ? " fail" : " pass"), x: p.x + p.w - 8, y: p.y + 18, "text-anchor": "end" },
+        s("title", {}, `Compared with the device: ${cmp.pass} in sync, ${cmp.fail} drift, ${cmp.other} other`), cmp.fail ? `✗ ${cmp.fail} drift` : `✓ ${cmp.pass}`));
       // ports, split by edge
       const ports = d.ports.filter((pt) => shown(pt, linkedPorts, d));
       const top = ports.filter((pt) => portEdge.get(d.id + "|" + pt.name) === "top");
@@ -490,6 +516,7 @@ export function topologyTab(ctx: TopoContext) {
     const over = s("g", { class: "topo-over" });
     if (lay === "routing") drawRouting(g, pos, linkPath, over);
     if (lay === "overlay") drawOverlay(g, pos, over);
+    if (trace) drawTrace(g, linkPath, over);
     layer.prepend(linkLayer, over);
     if (!fitted) fit();
   }
@@ -591,7 +618,8 @@ export function topologyTab(ctx: TopoContext) {
     const f = p.iface;
     const st = !f ? "free" : f.adminState === "Down" ? "admin" : f.operational === "True" ? "up" : f.operational === "False" ? "down" : "warn";
     const key = `port:${d.id}|${p.name}`;
-    const gEl = s("g", { class: "topo-port pt-" + st + (carrying.has(d.id + "|" + p.name) ? " carry" : "") + (isSel("port", d.id + "|" + p.name) ? " sel" : "") + hlClass("ports", d.id + "|" + p.name) + (isNew(key) ? " chg" : "") });
+    const pc = f ? cmpOf(f.id) : undefined;
+    const gEl = s("g", { class: "topo-port pt-" + st + (carrying.has(d.id + "|" + p.name) ? " carry" : "") + (pc?.verdict === "fail" ? " drift" : "") + (isSel("port", d.id + "|" + p.name) ? " sel" : "") + hlClass("ports", d.id + "|" + p.name) + (isNew(key) ? " chg" : "") });
     gEl.addEventListener("click", clicked(() => select({ t: "port", dev: d.id, port: p.name })));
     const short = p.name.replace(/^(ethernet-?|eth|Ethernet)/i, "");
     // the port's name inside it; its address outside, away from the box
@@ -678,6 +706,18 @@ export function topologyTab(ctx: TopoContext) {
         if (!sg) return out;
         for (const m of sg.members) { out.nodes.add(m.device); for (const p of m.ports ?? []) out.ports.add(m.device + "|" + p); }
         for (const t of tunnels(g, [sg])) out.sess.add(t.id);
+        return out;
+      }
+      case "trace": {
+        const p = trace?.paths[traceBranch];
+        if (!p) return out;
+        for (const hop of p) {
+          out.nodes.add(hop.node);
+          if (hop.link) out.links.add(hop.link);
+          if (hop.in) out.ports.add(hop.node + "|" + hop.in);
+          if (hop.out) out.ports.add(hop.node + "|" + hop.out);
+        }
+        for (const l of traceEnds()) out.links.add(l.id);
         return out;
       }
       case "tun": {
@@ -776,6 +816,12 @@ export function topologyTab(ctx: TopoContext) {
     const opened = new Map<string, boolean>();
     if (same) for (const d of side.querySelectorAll("details")) opened.set(d.querySelector("summary")?.textContent ?? "", d.open);
     const scroll = aside.scrollTop;
+    // every scrolling container around the panel keeps its position: in a
+    // narrow window the drawing and the panel scroll together, and rebuilding
+    // the panel would otherwise snap the page
+    const outer: [HTMLElement, number][] = [];
+    for (let p = aside.parentElement; p; p = p.parentElement) if (p.scrollTop) outer.push([p, p.scrollTop]);
+    const keepOuter = () => { for (const [p, top] of outer) p.scrollTop = top; };
     clear(side);
     if (!graph) return;
     const g = graph;
@@ -790,6 +836,7 @@ export function topologyTab(ctx: TopoContext) {
       case "sess": { const x = g.sessions.find((y) => y.id === (sel as { id: string }).id); if (x) append(side, ...sessView(x)); break; }
       case "seg": { const x = g.segments.find((y) => y.id === (sel as { id: string }).id); if (x) append(side, ...segView(x)); break; }
       case "tun": { const x = tunnels(g, g.segments).find((y) => y.id === (sel as { id: string }).id); if (x) append(side, ...tunView(x)); break; }
+      case "trace": if (trace) append(side, ...traceView(trace)); break;
     }
     if (!side.childElementCount) append(side, ...overview(g));
     renderChanges();
@@ -799,6 +846,7 @@ export function topologyTab(ctx: TopoContext) {
         if (o !== undefined) d.open = o;
       }
       aside.scrollTop = scroll;
+      keepOuter();
     } else aside.scrollTop = 0;
   }
 
@@ -815,7 +863,7 @@ export function topologyTab(ctx: TopoContext) {
         ["Links", h("span", {}, ...[...states].map(([st, n]) => h("span", { class: "tag lk-tag lk-" + st, title: LINK_TEXT[st] }, `${n} ${st}`)))],
         ["Resources", String(g.resources.length)]]),
       g.skipped?.length ? h("p", { class: "err small" }, "Not allowed to list: " + g.skipped.join(", ")) : null,
-      ...routingSummary(g), ...overlaySummary(g),
+      ...routingSummary(g), ...overlaySummary(g), compareOverview(g),
       section("Every kind the operator serves",
         h("p", { class: "muted small" }, "Grouped by what they configure. Click a kind to list its objects; kinds with none are greyed out."),
         ...CAT_ORDER.filter((c) => byCat.has(c)).map((c) => h("div", { class: "topo-cat" },
@@ -859,7 +907,8 @@ export function topologyTab(ctx: TopoContext) {
         segList(g_().segments.filter((sg) => sg.members.some((m) => m.device === d.id)), d.id)) : null,
       section(`Configured by (${d.resources.length})`,
         ...CAT_ORDER.filter((c) => byCat.has(c)).map((c) => h("div", { class: "topo-cat" }, h("div", { class: "muted small" }, CAT_LABEL[c]),
-          h("div", { class: "topo-list" }, ...byCat.get(c)!.map((r) => h("div", {}, goRes(r.id), " ", readyTag(r.ready, r.reason), r.paused ? tag("paused", "tag-warn") : null)))))),
+          h("div", { class: "topo-list" }, ...byCat.get(c)!.map((r) => h("div", {}, goRes(r.id), " ", readyTag(r.ready, r.reason), r.paused ? tag("paused", "tag-warn") : null, " ", cmpTag(cmpOf(r.id)))))))),
+      compareSection(d),
       section("Conditions", conds(d.conditions)),
     ];
   }
@@ -999,6 +1048,7 @@ export function topologyTab(ctx: TopoContext) {
           h("td", {}, m.vlan ? String(m.vlan) : "—"), h("td", { class: "mono" }, m.vtep ?? "—"),
           h("td", {}, ...(m.ports ?? []).map((p) => h("span", {}, goPort(m.device, p), " "))),
           h("td", {}, readyTag(m.ready, m.reason), m.detail ? h("div", { class: "muted small" }, m.detail) : null)))),
+      traceForm(sg),
       section("Objects", h("div", { class: "topo-list" }, ...sg.members.flatMap((m) => m.res.map((id) => h("div", {}, goRes(id)))))),
       vniSel.value !== sg.id && layer_() === "overlay" ? h("button", { class: "small", onclick: () => { vniSel.value = sg.id; store.set("vni", sg.id); draw(); } }, "Draw only this VNI") : null,
     ];
@@ -1014,6 +1064,223 @@ export function topologyTab(ctx: TopoContext) {
       h("p", { class: "muted small" }, "With BGP host reachability, the tunnel isn't configured as such: it exists because both VTEPs advertise the same VNI in EVPN. Its packets travel the underlay between the two VTEP addresses."),
       section("VNIs", segList(g_().segments.filter((sg) => t.vnis.includes(sg.vni)))),
     ];
+  }
+
+  // ----- path trace (phase 6a) -----
+  let trace: TraceResult | null = null;
+  let traceBranch = 0;
+  // a lab capture (capture-path.sh, format canopy-captures/v1) compared with the trace
+  interface CaptureFile { format: string; source?: string; destination?: string; ping?: { sent: number; received: number } | null;
+    captures: { node: string; port: string; frames: number; vxlan?: number; samples?: { vni?: number; outer?: string; inner?: string; what?: string; vlan?: number }[] }[] }
+  let capture: CaptureFile | null = null;
+  // per link: what the capture saw on it (both ends summed per direction of the outer header)
+  interface LinkSeen { frames: number; forward: boolean; reverse: boolean; samples: string[] }
+  function captureByLink(g: TopoGraph): Map<string, LinkSeen> {
+    const out = new Map<string, LinkSeen>();
+    if (!capture || !trace) return out;
+    const vteps = /(\d+\.\d+\.\d+\.\d+) → (\d+\.\d+\.\d+\.\d+)/.exec(trace.paths[0]?.[0]?.headers.find((x) => x.outer && x.layer === "IPv4")?.text ?? "");
+    const byName = (n: string) => g.devices.find((d) => d.name === n || d.hostname === n)?.id ?? (g.externals.find((e) => e.name === n)?.id);
+    for (const c of capture.captures) {
+      if (!c.frames) continue;
+      const node = byName(c.node);
+      if (!node) continue;
+      for (const l of linksOf(node, c.port)) {
+        const x = out.get(l.id) ?? { frames: 0, forward: false, reverse: false, samples: [] };
+        x.frames = Math.max(x.frames, c.frames);
+        for (const sm of c.samples ?? []) {
+          if (vteps && sm.outer === `${vteps[1]} > ${vteps[2]}`) x.forward = true;
+          if (vteps && sm.outer === `${vteps[2]} > ${vteps[1]}`) x.reverse = true;
+          const txt = [sm.outer ? `outer ${sm.outer}` : "", sm.vni ? `VNI ${sm.vni}` : "", sm.vlan ? `VLAN ${sm.vlan}` : "", sm.inner ? `inner ${sm.inner}` : "", sm.what ?? ""].filter(Boolean).join(", ");
+          if (txt && !x.samples.includes(txt)) x.samples.push(txt);
+        }
+        out.set(l.id, x);
+      }
+    }
+    return out;
+  }
+
+  async function loadCapture() {
+    const ta = h("textarea", { class: "code edit-yaml", rows: 12, placeholder: "Paste the JSON that capture-path.sh printed, or choose its file" }) as HTMLTextAreaElement;
+    const file = h("input", { type: "file", accept: ".json,application/json" }) as HTMLInputElement;
+    file.addEventListener("change", async () => { const f = file.files?.[0]; if (f) ta.value = await f.text(); });
+    const out = h("div", { class: "edit-out" });
+    const body = h("div", {},
+      h("p", { class: "small" }, "In the lab, send traffic and capture on every link with ", h("code", {}, "capture-path.sh"), " (on the station: ",
+        h("code", {}, "bash capture-path.sh cis-az1-host01 192.168.10.2 > capture.json"), "), then load its output here. The drawing then marks the links the frames really crossed."),
+      file, ta, out);
+    const done = await modal("Compare with a capture", body, [{ label: "Compare", value: "ok", primary: true }], {
+      wide: true,
+      keepOpen: async () => {
+        clear(out);
+        try {
+          const c = JSON.parse(ta.value) as CaptureFile;
+          if (c.format !== "canopy-captures/v1" || !Array.isArray(c.captures)) throw new Error("not a capture-path.sh result (format canopy-captures/v1)");
+          capture = c;
+          return false;
+        } catch (e) { append(out, h("p", { class: "small err" }, errText(e))); return true; }
+      },
+    });
+    if (done === "ok") { draw(); renderSide(); }
+  }
+
+  function captureSection(g: TopoGraph, t: TraceResult): Child {
+    if (!capture) return section("Real traffic (lab)", h("p", { class: "muted small" }, "Compare this computed path with frames captured in the lab."),
+      h("button", { class: "small", onclick: () => loadCapture() }, "Compare with a capture…"));
+    const seen = captureByLink(g);
+    const predicted = new Set(t.paths.flatMap((p) => p.map((x) => x.link).filter((x): x is string => !!x)));
+    // which computed paths the frames took, per direction
+    const took = (dir: "forward" | "reverse") => t.paths.map((p, i) => [i, p] as const)
+      .filter(([, p]) => p.some((x) => x.link) && p.every((x) => !x.link || seen.get(x.link)?.[dir])).map(([i]) => i + 1);
+    const fwd = took("forward"), rev = took("reverse");
+    const unexpected = [...seen].filter(([id, x]) => !predicted.has(id) && (x.forward || x.reverse));
+    const linkName = (id: string) => { const l = g.links.find((x) => x.id === id); return l ? `${epText(l.a)} — ${epText(l.b)}` : id; };
+    return section("Real traffic (lab)",
+      h("p", { class: "small" }, `${capture.source ?? "?"} → ${capture.destination ?? "?"}`, capture.ping ? `: ${capture.ping.received}/${capture.ping.sent} pings answered` : ""),
+      t.paths.length ? h("p", { class: "small" },
+        fwd.length ? `Towards the destination the frames took path ${fwd.join(", ")}` : "No computed path was seen end to end towards the destination",
+        rev.length ? `; the replies came back over path ${rev.join(", ")} (each direction is hashed on its own).` : ".") : null,
+      unexpected.length ? h("p", { class: "small err" }, "Seen on links the trace doesn't predict: ", unexpected.map(([id]) => linkName(id)).join("; ")) : null,
+      h("table", { class: "topo-table" }, h("tr", {}, ...["Link", "Frames", "Seen", ""].map((x) => h("th", {}, x))),
+        ...[...seen].map(([id, x]) => h("tr", {}, h("td", { class: "small" }, linkName(id)), h("td", {}, String(x.frames)),
+          h("td", { class: "small" }, [x.forward ? "to destination" : "", x.reverse ? "replies" : ""].filter(Boolean).join(", ") || (x.samples.length ? "host side" : "")),
+          h("td", { class: "muted small" }, x.samples.slice(0, 2).join(" | "))))),
+      h("div", { class: "row topo-controls" }, h("button", { class: "small", onclick: () => loadCapture() }, "Load another capture"),
+        h("button", { class: "small", onclick: () => { capture = null; draw(); renderSide(); } }, "Remove the capture")));
+  }
+  // per segment: the hosts the devices learned (MAC tables)
+  const macs = new Map<string, { mac: string; dev: string; port: string; remote?: string }[]>();
+
+  // the links between the trace's end ports and the hosts behind them
+  function traceEnds(): TopoLink[] {
+    if (!trace) return [];
+    const out: TopoLink[] = [];
+    for (const e of [trace.from, trace.to]) out.push(...linksOf(e.node, e.port).filter((l) => l.a.node.startsWith("ext:") || l.b.node.startsWith("ext:")));
+    return out;
+  }
+
+  async function runTrace(vni: number, from: TraceEnd, to: TraceEnd) {
+    try {
+      trace = (await opApi.trace(ctx.options(), vni, from, to)).trace;
+      traceBranch = 0;
+      select({ t: "trace" }, true);
+    } catch (e) { toast(errText(e), "err"); }
+  }
+
+  // the MAC tables of a segment's members, read over gNMI (NX-OS paths)
+  async function readMacs(sg: TopoSegment) {
+    const found: { mac: string; dev: string; port: string; remote?: string }[] = [];
+    const errors: string[] = [];
+    for (const m of sg.members) {
+      const d = devById(m.device);
+      if (!d || !m.vlan) continue;
+      if (!/cisco/i.test(d.provider ?? "")) { errors.push(`${d.name}: reading MAC tables is implemented for NX-OS only`); continue; }
+      try {
+        const sid = await ctx.session(d.namespace, d.name);
+        const res = await api.get(sid, ["/System/mac-items/table-items/vlan-items"], "ALL", "");
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const data = res.data as any;
+        const list = data?.System?.["mac-items"]?.["table-items"]?.["vlan-items"]?.["MacAddressEntry-list"] ?? [];
+        for (const e of list as Record<string, unknown>[]) {
+          if (String(e.vlan) !== `vlan-${m.vlan}` || e.type === "gateway") continue;
+          const port = String(e.port ?? "");
+          const ip = /(\d+\.\d+\.\d+\.\d+)/.exec(port)?.[1];
+          found.push({ mac: String(e.macAddress), dev: m.device, port, remote: /^nve/i.test(port) ? ip ?? port : undefined });
+        }
+      } catch (e) { errors.push(`${d.name}: ${errText(e)}`); }
+    }
+    macs.set(sg.id, found);
+    if (errors.length) toast(errors.join("\n"), "err");
+    renderSide();
+  }
+
+  function traceForm(sg: TopoSegment) {
+    const ends: TraceEnd[] = sg.members.flatMap((m) => (m.ports ?? []).map((p) => ({ node: m.device, port: p })));
+    if (!ends.length) return section("Trace a frame", h("p", { class: "muted small" }, "No port carries this VNI's VLAN, so there is nothing to trace from."));
+    const opt = (e: TraceEnd) => h("option", { value: e.node + "|" + e.port }, `${nodeName(e.node)} ${e.port}`);
+    const fromSel = h("select", {}, ...ends.map(opt)) as HTMLSelectElement;
+    const toSel = h("select", {}, ...ends.map(opt)) as HTMLSelectElement;
+    if (ends.length > 1) toSel.selectedIndex = 1;
+    const parse = (v: string): TraceEnd => { const i = v.lastIndexOf("|"); return { node: v.slice(0, i), port: v.slice(i + 1) }; };
+    const learned = macs.get(sg.id);
+    return section("Trace a frame",
+      h("p", { class: "muted small" }, "From a port carrying the VNI to another: every hop, the headers on each stretch, where the frame is wrapped in VXLAN and unwrapped, and every equal-cost underlay path. Computed from the cluster's objects; no device is contacted."),
+      h("div", { class: "row topo-controls" }, h("label", { class: "small" }, "From ", fromSel), h("label", { class: "small" }, "to ", toSel),
+        h("button", { class: "small primary", onclick: () => runTrace(sg.vni, parse(fromSel.value), parse(toSel.value)) }, "Trace")),
+      h("div", { class: "row topo-controls" },
+        h("button", { class: "small", title: "Read the members' MAC tables over gNMI (read-only) to see which hosts are behind which port", onclick: () => readMacs(sg) },
+          learned ? "Read the MAC tables again" : "Find hosts in the MAC tables")),
+      learned ? (learned.length ? h("table", { class: "topo-table" }, h("tr", {}, ...["MAC", "Device", "Learned on", ""].map((x) => h("th", {}, x))),
+        ...learned.map((x) => h("tr", {}, h("td", { class: "mono small" }, x.mac), h("td", {}, goNode(x.dev)),
+          h("td", { class: "small" }, x.remote ? `remote VTEP ${x.remote}` : x.port),
+          h("td", {}, !x.remote ? h("button", { class: "link small", title: "Trace from the selected port to this host", onclick: () => runTrace(sg.vni, parse(fromSel.value), { node: x.dev, port: x.port }) }, "trace to") : null))))
+        : h("p", { class: "muted small" }, "No host MACs learned in the VNI's VLAN: hosts are learned while they send traffic.")) : null);
+  }
+
+  const WRAP: Record<string, string> = { encap: "wraps in VXLAN", decap: "unwraps", reencap: "unwraps and wraps again" };
+  const headerStack = (hs: TraceResult["paths"][number][number]["headers"]) =>
+    h("div", { class: "hdr-stack" }, ...hs.map((x) => h("div", { class: "hdr" + (x.outer ? " outer" : "") }, h("b", {}, x.layer), " ", x.text)));
+
+  function traceView(t: TraceResult): Child[] {
+    const p = t.paths[traceBranch] ?? [];
+    const kindText: Record<string, string> = { local: "on one device", fabric: "within one EVPN domain", multisite: "between sites, through the border gateways", blocked: "no path" };
+    return [
+      h("h3", {}, "Frame trace ", tag(kindText[t.kind] ?? t.kind, t.kind === "blocked" ? "tag-warn" : "")),
+      h("p", { class: "small" }, `VNI ${t.vni}${t.vlan ? ` (VLAN ${t.vlan})` : ""}: `, goPort(t.from.node, t.from.port), " → ", goPort(t.to.node, t.to.port)),
+      t.blocked ? h("p", { class: "small err" }, t.blocked) : null,
+      ...(t.notes ?? []).map((n) => h("p", { class: "muted small" }, n)),
+      t.paths.length > 1 ? h("div", { class: "row topo-controls" }, ...t.paths.map((_, i) => h("button", { class: "small" + (i === traceBranch ? " primary" : ""),
+        onclick: () => { traceBranch = i; draw(); renderSide(); } }, `Path ${i + 1}: via ${t.paths[i].slice(1, -1).map((x) => nodeName(x.node)).join(", ") || "direct"}`))) : null,
+      ...p.map((hop, i) => h("div", { class: "trace-hop" + (hop.wrap ? " wrap-" + hop.wrap : "") },
+        h("div", { class: "trace-hop-head" }, h("span", { class: "trace-n" }, String(i + 1)), " ", hop.node.startsWith("ext:") ? nodeName(hop.node) : goNode(hop.node),
+          " ", h("span", { class: "muted small" }, hop.role), hop.wrap ? h("span", { class: "tag trace-wrap" }, WRAP[hop.wrap] ?? hop.wrap) : null),
+        h("div", { class: "small" }, [hop.in ? `in ${hop.in}` : "", hop.out ? `out ${hop.out}` : ""].filter(Boolean).join(" · ")),
+        h("div", { class: "small" }, hop.action),
+        hop.headers?.length ? h("details", { class: "small", open: !!hop.wrap || i === p.length - 1 },
+          h("summary", {}, i === p.length - 1 ? "Headers as it leaves to the host" : "Headers on the next stretch"), headerStack(hop.headers)) : null)),
+      captureSection(g_(), t),
+      t.bum ? section("Broadcasts and unknown unicast (ARP)", h("p", { class: "small" }, t.bum.text)) : null,
+      h("div", { class: "row topo-controls" }, h("button", { class: "small", onclick: () => { trace = null; select({ t: "cluster" }); } }, "Clear the trace")),
+    ];
+  }
+
+  // the trace on the drawing: the chosen path in bold with a dot running along it
+  function drawTrace(g: TopoGraph, linkPath: Map<string, string>, into: SVGGElement) {
+    const t = trace;
+    const p = t?.paths[traceBranch];
+    if (!t || !p) return;
+    const nums = (d: string) => (d.match(/-?\d+(\.\d+)?/g) ?? []).map(Number);
+    // a link's path, turned to start at the given end
+    const along = (l: TopoLink, node: string, port: string) => {
+      const d = linkPath.get(l.id);
+      if (!d) return "";
+      if (l.a.node === node && portKey(l.a.port) === portKey(port)) return d;
+      const n = nums(d);
+      return n.length < 8 ? d : `M${n[6]},${n[7]} C${n[4]},${n[5]} ${n[2]},${n[3]} ${n[0]},${n[1]}`;
+    };
+    const segs: string[] = [];
+    const hostLink = (e: TraceEnd) => linksOf(e.node, e.port).find((l) => l.a.node.startsWith("ext:") || l.b.node.startsWith("ext:"));
+    const first = hostLink(t.from);
+    if (first) { const ext = first.a.node.startsWith("ext:") ? first.a : first.b; segs.push(along(first, ext.node, ext.port)); }
+    for (const hop of p) {
+      if (!hop.link || !hop.out) continue;
+      const l = g.links.find((x) => x.id === hop.link);
+      if (l) segs.push(along(l, hop.node, hop.out));
+    }
+    const last = hostLink(t.to);
+    if (last) segs.push(along(last, t.to.node, t.to.port));
+    const d = segs.filter(Boolean).map((x, i) => (i === 0 ? x : x.replace(/^M/, "L"))).join(" ");
+    if (!d) return;
+    into.append(s("path", { class: "trace-path", d }));
+    // the links the lab capture saw frames on: green to the destination, blue replies
+    for (const [id, x] of captureByLink(g)) {
+      const ld = linkPath.get(id);
+      if (!ld) continue;
+      into.append(s("path", { class: "cap-seen" + (x.forward ? " fwd" : "") + (x.reverse ? " rev" : ""), d: ld },
+        s("title", {}, `${x.frames} frames captured${x.forward ? ", towards the destination" : ""}${x.reverse ? ", replies" : ""}\n${x.samples.slice(0, 3).join("\n")}`)));
+    }
+    const dot = s("circle", { class: "trace-dot", r: 6 });
+    dot.append(s("animateMotion", { dur: `${Math.max(2, segs.length)}s`, repeatCount: "indefinite", path: d }));
+    into.append(dot);
   }
 
   function extView(e: TopoExternal): Child[] {
@@ -1146,6 +1413,119 @@ export function topologyTab(ctx: TopoContext) {
     if (done === "delete") { sel = dev ? { t: "device", id: dev } : { t: "cluster" }; await afterChange(`${refText(ref)} deleted`); }
   }
 
+  // ----- comparison with the devices (read-only gNMI) -----
+  const compared = new Map<string, Compared>(); // resource ID -> result
+  const comparing = new Set<string>(); // Device IDs being compared
+  // the kinds worth comparing: what a provider writes to the device
+  const comparable = (r: TopoResource) => !["ipam", "fabric", "provider"].includes(r.category);
+  const cmpOf = (id: string) => {
+    const c = compared.get(id);
+    if (!c) return undefined;
+    const r = resById(id);
+    return r && JSON.stringify(r.spec ?? {}) !== c.spec ? { ...c, verdict: "stale", detail: "the spec changed since it was compared; compare again" } : c;
+  };
+  const CMP_TEXT: Record<string, string> = {
+    pass: "in sync: the device has what the object configures",
+    fail: "drift: the device differs from what the object configures",
+    unknown: "couldn't decide (see the reasons)",
+    na: "not comparable: the provider's fixtures don't cover this kind",
+    error: "couldn't compare",
+    stale: "compared before the spec last changed",
+  };
+  const cmpTag = (c?: Compared) => c ? h("span", { class: "tag cmp-tag cmp-" + c.verdict, title: `${CMP_TEXT[c.verdict] ?? c.verdict}${c.detail ? "\n" + c.detail : ""}` },
+    c.verdict === "pass" ? "in sync" : c.verdict === "fail" ? "drift" : c.verdict === "na" ? "n/a" : c.verdict) : null;
+
+  function deviceCmp(d: TopoDevice) {
+    const n = { pass: 0, fail: 0, other: 0 };
+    for (const id of d.resources) {
+      const c = cmpOf(id);
+      if (!c || c.verdict === "na") continue;
+      if (c.verdict === "pass") n.pass++; else if (c.verdict === "fail") n.fail++; else n.other++;
+    }
+    return n.pass + n.fail + n.other ? n : null;
+  }
+
+  async function compareDevices(ids: string[]) {
+    const todo = ids.filter((id) => !comparing.has(id));
+    if (!todo.length) return;
+    for (const id of todo) comparing.add(id);
+    draw(); renderSide();
+    const one = async (id: string) => {
+      const d = devById(id);
+      if (!d) return;
+      try {
+        let sid: string;
+        try { sid = await ctx.session(d.namespace, d.name); }
+        catch (e) { toast(`${d.name}: ${errText(e)}`, "err"); return; }
+        for (const rid of d.resources) {
+          const r = resById(rid);
+          if (!r || !comparable(r)) continue;
+          const spec = JSON.stringify(r.spec ?? {});
+          try {
+            const v = await opApi.verify(ctx.options(), sid, r.kind, r.namespace, r.name);
+            const ok = v.leaves.filter((l) => l.status === "ok").length;
+            const checked = v.leaves.filter((l) => l.status !== "skipped").length;
+            compared.set(rid, { verdict: v.verdict, detail: v.reasons.join("; "), ok, total: checked, leaves: v.leaves, spec, at: new Date() });
+          } catch (e) {
+            const code = e instanceof ApiError ? e.err.code : "";
+            compared.set(rid, { verdict: code === "not_found" && /fixture/i.test(errText(e)) ? "na" : "error", detail: errText(e), ok: 0, total: 0, leaves: [], spec, at: new Date() });
+          }
+          renderSide();
+        }
+      } finally {
+        comparing.delete(id);
+        draw(); renderSide();
+      }
+    };
+    // a few devices at a time; each device's objects one after another
+    const queue = [...todo];
+    await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => { while (queue.length) await one(queue.shift()!); }));
+  }
+
+  function compareSection(d: TopoDevice) {
+    const n = deviceCmp(d);
+    const busy = comparing.has(d.id);
+    const rows = d.resources.map((id) => [id, cmpOf(id)] as const).filter(([, c]) => c);
+    return section("Compared with the device",
+      h("div", { class: "row" },
+        h("button", { class: "small", disabled: busy, title: "Read over gNMI what each object here configures and compare (read-only; connects to the device when needed)",
+          onclick: () => compareDevices([d.id]) }, busy ? "Comparing…" : rows.length ? "Compare again" : "Compare with the device"),
+        n ? h("span", { class: "small" }, h("span", { class: "cmp-tag tag cmp-pass" }, `${n.pass} in sync`), " ", n.fail ? h("span", { class: "cmp-tag tag cmp-fail" }, `${n.fail} drift`) : null, " ",
+          n.other ? h("span", { class: "cmp-tag tag cmp-unknown" }, `${n.other} other`) : null) : null),
+      rows.length ? h("table", { class: "topo-table" }, ...rows.map(([id, c]) => h("tr", {}, h("td", {}, goRes(id)), h("td", {}, cmpTag(c!)),
+        h("td", { class: "muted small" }, c!.total ? `${c!.ok}/${c!.total} leaves` : "")))) : h("p", { class: "muted small" }, "Not compared yet. The comparison uses the fixtures of the network-operator checkout set in the cluster settings."));
+  }
+
+  function compareDetail(r: TopoResource) {
+    const c = cmpOf(r.id);
+    if (!c) return null;
+    return section("Compared with the device",
+      h("p", { class: "small" }, cmpTag(c), " ", `${c.at.toLocaleTimeString()}`, c.detail ? h("div", { class: "muted small" }, c.detail) : null),
+      c.leaves.length ? h("table", { class: "topo-table" }, h("tr", {}, ...["Path", "Expected", "On the device", ""].map((x) => h("th", {}, x))),
+        ...c.leaves.map((l) => h("tr", {}, h("td", { class: "mono small" }, l.path), h("td", { class: "mono small" }, short(l.expected)),
+          h("td", { class: "mono small" + (l.status === "skipped" ? " muted" : "") }, short(l.actual)),
+          h("td", {}, h("span", { class: "tag cmp-tag cmp-" + (l.status === "ok" ? "pass" : l.status === "skipped" ? "na" : l.status === "error" ? "unknown" : "fail"),
+            title: l.status === "skipped" ? "Not compared: it depends on config this object doesn't set" : "" }, l.status))))) : null);
+  }
+  function compareOverview(g: TopoGraph) {
+    let pass = 0, fail = 0, other = 0;
+    const drifted: string[] = [];
+    for (const r of g.resources) {
+      const c = cmpOf(r.id);
+      if (!c || c.verdict === "na") continue;
+      if (c.verdict === "pass") pass++; else if (c.verdict === "fail") { fail++; drifted.push(r.id); } else other++;
+    }
+    const ready = g.devices.filter((d) => d.ready === "True");
+    return section("Compared with the devices",
+      h("p", { class: "muted small" }, "Reads over gNMI (read-only) what every object configures and compares it with the spec, using the fixtures of the network-operator checkout in the cluster settings."),
+      h("div", { class: "row" }, h("button", { class: "small", disabled: comparing.size > 0, onclick: () => compareDevices(ready.map((d) => d.id)) },
+        comparing.size ? `Comparing ${comparing.size} device${comparing.size === 1 ? "" : "s"}…` : `Compare all ${ready.length} ready devices`),
+        pass + fail + other ? h("span", { class: "small" }, h("span", { class: "tag cmp-tag cmp-pass" }, `${pass} in sync`), " ",
+          h("span", { class: "tag cmp-tag cmp-fail" }, `${fail} drift`), " ", other ? h("span", { class: "tag cmp-tag cmp-unknown" }, `${other} other`) : null) : null),
+      drifted.length ? h("div", { class: "topo-list" }, ...drifted.map((id) => h("div", {}, goRes(id), " ", cmpTag(cmpOf(id))))) : null);
+  }
+  const short = (v: unknown) => v === undefined || v === null ? "—" : clip(typeof v === "string" ? v : JSON.stringify(v), 80);
+
   // controls for one object: what the operator lets you change on it
   function controlsFor(r: TopoResource) {
     const ref = refOf(r), dev = r.device;
@@ -1172,6 +1552,7 @@ export function topologyTab(ctx: TopoContext) {
         h("td", { class: "mono small" }, x.field), h("td", {}, x.target && !x.target.includes(":") && x.kind !== "Device" ? goRes(x.target) : `${x.kind ?? "?"} ${x.name}`),
         h("td", {}, x.resolved ? "" : tag("missing", "tag-warn")))))) : null,
       r.refBy?.length ? section("Referenced by", h("div", { class: "topo-list" }, ...r.refBy.map((id) => h("div", {}, goRes(id))))) : null,
+      compareDetail(r),
       section("Conditions", conds(r.conditions) ?? h("p", { class: "muted small" }, "None reported.")),
       h("details", { class: "topo-sec", open: true }, h("summary", {}, "Spec"), json(r.spec ?? {})),
       r.status ? h("details", { class: "topo-sec" }, h("summary", {}, "Status"), json(r.status)) : null,
@@ -1192,5 +1573,8 @@ export function topologyTab(ctx: TopoContext) {
     refresh() { if (!graph) load(); else { draw(); schedule(); } },
   };
 }
+
+// portKey matches the server's PortKey: Ethernet1/3, eth1/3, ethernet-1/3 compare equal
+function portKey(x: string) { x = x.trim().toLowerCase(); if (x.startsWith("ethernet")) x = "eth" + x.slice(8); return x.replace(/-/g, ""); }
 
 function clip(t: string, n: number) { return t.length > n ? t.slice(0, Math.max(1, n - 1)) + "…" : t; }

@@ -1,0 +1,414 @@
+package topology
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Path trace (phase 6a): how a frame on an overlay segment travels from one
+// port to another, hop by hop, with the headers it carries on each stretch.
+// It is computed from the graph alone (what the operator configures and
+// reports): the segment's members and VTEPs, the OSPF adjacencies that are up
+// (the underlay), the EVPN domains and the border gateways. It shows every
+// equal-cost underlay path, since a flow takes one of them by its hash.
+
+// TraceEnd is where a frame enters or leaves: a port on a Device.
+type TraceEnd struct {
+	Node string `json:"node"`
+	Port string `json:"port"`
+}
+
+// Trace is the result.
+type Trace struct {
+	VNI     int64    `json:"vni"`
+	VLAN    int64    `json:"vlan,omitempty"`
+	From    TraceEnd `json:"from"`
+	To      TraceEnd `json:"to"`
+	Kind    string   `json:"kind"` // local (same device), fabric (one EVPN domain), multisite (through border gateways), blocked
+	Blocked string   `json:"blocked,omitempty"`
+	Paths   [][]*Hop `json:"paths"` // one per equal-cost path
+	BUM     *BUM     `json:"bum,omitempty"`
+	Notes   []string `json:"notes,omitempty"`
+}
+
+// Hop is one device on the way.
+type Hop struct {
+	Node    string    `json:"node"`
+	In      string    `json:"in,omitempty"`   // port the frame or packet arrives on
+	Out     string    `json:"out,omitempty"`  // port it leaves on
+	Link    string    `json:"link,omitempty"` // the link it leaves over
+	Role    string    `json:"role"`           // ingress VTEP, spine (transit), egress VTEP, border gateway, DCI (not managed), bridge
+	Action  string    `json:"action"`
+	Headers []*Header `json:"headers"`        // as it leaves this hop, outermost first
+	Wrap    string    `json:"wrap,omitempty"` // encap, decap, reencap: what happens to the headers here
+}
+
+// Header is one header of the stack.
+type Header struct {
+	Layer string `json:"layer"` // Ethernet, 802.1Q, IPv4, UDP, VXLAN, payload
+	Text  string `json:"text"`
+	Outer bool   `json:"outer,omitempty"` // added by the overlay
+}
+
+// BUM is how broadcast, unknown unicast and multicast (an ARP request) travel.
+type BUM struct {
+	Mode      string   `json:"mode"` // multicast, ingress-replication
+	Group     string   `json:"group,omitempty"`
+	RP        []string `json:"rp,omitempty"`        // devices holding the rendezvous point
+	Receivers []string `json:"receivers,omitempty"` // VTEPs of the segment in the same domain
+	Text      string   `json:"text"`
+}
+
+type adj struct {
+	to, port, peerPort, link string
+}
+
+const maxPaths = 8
+
+// TraceFrame traces a frame on a segment (by VNI) between two ports.
+func (g *Graph) TraceFrame(vni int64, from, to TraceEnd) *Trace {
+	t := &Trace{VNI: vni, From: from, To: to, Paths: [][]*Hop{}}
+	var seg *Segment
+	for _, s := range g.Segments {
+		if s.VNI == vni {
+			seg = s
+		}
+	}
+	if seg == nil {
+		return t.block(fmt.Sprintf("no segment with VNI %d", vni))
+	}
+	src, dst := member(seg, from.Node), member(seg, to.Node)
+	switch {
+	case src == nil:
+		return t.block(fmt.Sprintf("%s doesn't carry VNI %d", nodeShort(from.Node), vni))
+	case dst == nil:
+		return t.block(fmt.Sprintf("%s doesn't carry VNI %d", nodeShort(to.Node), vni))
+	}
+	t.VLAN = src.VLAN
+	devs := map[string]*Device{}
+	for _, d := range g.Devices {
+		devs[d.ID] = d
+	}
+	inner := func(port TraceEnd, vlan int64) []*Header {
+		hs := []*Header{{Layer: "Ethernet", Text: "source host → destination host (inner frame)"}}
+		if tagged(devs[port.Node], port.Port, vlan) {
+			hs = append(hs, &Header{Layer: "802.1Q", Text: fmt.Sprintf("VLAN %d", vlan)})
+		}
+		return append(hs, &Header{Layer: "payload", Text: "IP packet / ARP"})
+	}
+	if src.Device == dst.Device {
+		t.Kind = "local"
+		t.Paths = append(t.Paths, []*Hop{{Node: from.Node, In: from.Port, Out: to.Port, Role: "bridge",
+			Action:  fmt.Sprintf("bridges the frame in VLAN %d from %s to %s; it never leaves the device", src.VLAN, from.Port, to.Port),
+			Headers: inner(to, dst.VLAN)}})
+		return t
+	}
+	if src.VTEP == "" || dst.VTEP == "" {
+		return t.block("both devices need a VTEP (an NVE source address) to carry the frame over the fabric")
+	}
+	under := g.underlay()
+	vx := func(a, b string) []*Header {
+		return []*Header{
+			{Layer: "Ethernet", Text: "router MAC → next hop (rewritten on every hop)", Outer: true},
+			{Layer: "IPv4", Text: a + " → " + b, Outer: true},
+			{Layer: "UDP", Text: "dst port 4789 (src port: a hash of the inner frame, which picks the path)", Outer: true},
+			{Layer: "VXLAN", Text: fmt.Sprintf("VNI %d", vni), Outer: true},
+			{Layer: "Ethernet", Text: "source host → destination host (inner frame)"},
+			{Layer: "payload", Text: "IP packet / ARP"},
+		}
+	}
+	// one stretch over the underlay between two VTEPs of a domain
+	stretch := func(a, b *SegmentMember, encapAt, decapAt string) [][]*Hop {
+		var out [][]*Hop
+		for _, p := range under.paths(a.Device, b.Device) {
+			var hops []*Hop
+			for i, step := range p {
+				h := &Hop{Node: step.node, In: step.in, Out: step.out, Link: step.link, Headers: vx(a.VTEP, b.VTEP)}
+				switch {
+				case i == 0:
+					h.Role, h.Wrap = "ingress VTEP", encapAt
+					h.Action = fmt.Sprintf("looks up the destination in VLAN %d: behind VTEP %s; wraps the frame in VXLAN (VNI %d) and routes it %s → %s out of %s", a.VLAN, b.VTEP, vni, a.VTEP, b.VTEP, step.out)
+				case i == len(p)-1:
+					h.Role, h.Wrap = "egress VTEP", decapAt
+					h.Action = fmt.Sprintf("receives VXLAN for its own address %s, VNI %d → VLAN %d", b.VTEP, vni, b.VLAN)
+				default:
+					h.Role = "spine (transit)"
+					h.Action = fmt.Sprintf("routes the outer packet to %s (OSPF); doesn't look inside", b.VTEP)
+				}
+				hops = append(hops, h)
+			}
+			out = append(out, hops)
+		}
+		return out
+	}
+	if src.Domain != "" && src.Domain == dst.Domain {
+		t.Kind = "fabric"
+		paths := stretch(src, dst, "encap", "decap")
+		if len(paths) == 0 {
+			return t.block(fmt.Sprintf("no underlay path from %s to %s: no chain of OSPF adjacencies that are up", nodeShort(src.Device), nodeShort(dst.Device)))
+		}
+		for _, p := range paths {
+			first, last := p[0], p[len(p)-1]
+			first.In = from.Port
+			last.Out = to.Port
+			last.Headers = inner(to, dst.VLAN)
+			last.Action += fmt.Sprintf("; unwraps it and sends the frame out of %s", to.Port)
+		}
+		t.Paths = paths
+		t.BUM = g.bum(seg, src)
+		if len(paths) > 1 {
+			t.Notes = append(t.Notes, fmt.Sprintf("%d equal-cost underlay paths: a flow takes one, chosen by the hash of its headers (the outer UDP source port carries the inner flow's hash)", len(paths)))
+		}
+		return t
+	}
+	// different domains: through the border gateways
+	bgwA, bgwB := gateway(seg, src.Domain), gateway(seg, dst.Domain)
+	if src.Domain == "" || dst.Domain == "" {
+		return t.block("a device isn't in an EVPN domain (no BGP session carrying L2VPN EVPN)")
+	}
+	if bgwA == nil || bgwB == nil {
+		return t.block(fmt.Sprintf("%s and %s are in different EVPN domains (of %s and %s), and no border gateway carrying VNI %d joins them; the frame stays in its own site",
+			nodeShort(src.Device), nodeShort(dst.Device), src.Domain, dst.Domain, vni))
+	}
+	t.Kind = "multisite"
+	var legA, legB [][]*Hop
+	if bgwA.Device == src.Device {
+		legA = [][]*Hop{nil}
+	} else {
+		legA = stretch(src, bgwA, "encap", "decap")
+	}
+	dci := g.dci(bgwA, bgwB, vni, vx)
+	if bgwB.Device == dst.Device {
+		legB = [][]*Hop{nil}
+	} else {
+		legB = stretch(bgwB, dst, "encap", "decap")
+	}
+	if len(legA) == 0 || len(legB) == 0 || dci == nil {
+		return t.block("no complete path: an underlay stretch to or from a border gateway, or the DCI between them, is missing")
+	}
+	for _, a := range legA {
+		for _, b := range legB {
+			if len(t.Paths) >= maxPaths {
+				break
+			}
+			var p []*Hop
+			p = append(p, a...)
+			// the gateway on site A: end of leg A (or the source itself), start of the DCI
+			gwA := &Hop{Node: bgwA.Device, Role: "border gateway", Wrap: "reencap", Out: dci[0].Out, Link: dci[0].Link, Headers: dci[0].Headers,
+				Action: fmt.Sprintf("unwraps the frame from its own site and wraps it again towards the other site's gateway: %s → %s", bgwA.VTEP, bgwB.VTEP)}
+			if len(a) > 0 {
+				gwA.In = a[len(a)-1].In
+				p = p[:len(p)-1]
+			} else {
+				gwA.In, gwA.Wrap = from.Port, "encap"
+				gwA.Action = fmt.Sprintf("wraps the frame in VXLAN (VNI %d) towards the other site's gateway: %s → %s", vni, bgwA.VTEP, bgwB.VTEP)
+			}
+			p = append(p, gwA)
+			p = append(p, dci[1:len(dci)-1]...)
+			gwB := &Hop{Node: bgwB.Device, Role: "border gateway", Wrap: "reencap", In: dci[len(dci)-1].In,
+				Action: fmt.Sprintf("unwraps the frame from the other site and wraps it again into its own: %s → %s", bgwB.VTEP, dst.VTEP)}
+			if len(b) > 0 {
+				gwB.Out, gwB.Link, gwB.Headers = b[0].Out, b[0].Link, b[0].Headers
+				p = append(p, gwB)
+				p = append(p, b[1:]...)
+				last := p[len(p)-1]
+				last.Out, last.Headers = to.Port, inner(to, dst.VLAN)
+				last.Action += fmt.Sprintf("; unwraps it and sends the frame out of %s", to.Port)
+			} else {
+				gwB.Out, gwB.Wrap, gwB.Headers = to.Port, "decap", inner(to, dst.VLAN)
+				gwB.Action = fmt.Sprintf("unwraps the frame from the other site, VNI %d → VLAN %d, and sends it out of %s", vni, dst.VLAN, to.Port)
+				p = append(p, gwB)
+			}
+			t.Paths = append(t.Paths, p)
+		}
+	}
+	t.Notes = append(t.Notes, "between sites the frame is wrapped three times: in site A to its border gateway, between the gateways over the DCI, and in site B from its gateway")
+	return t
+}
+
+func (t *Trace) block(why string) *Trace {
+	t.Kind, t.Blocked = "blocked", why
+	return t
+}
+
+func member(s *Segment, dev string) *SegmentMember {
+	for _, m := range s.Members {
+		if m.Device == dev {
+			return m
+		}
+	}
+	return nil
+}
+
+func gateway(s *Segment, domain string) *SegmentMember {
+	for _, m := range s.Members {
+		if m.BGW && m.Domain == domain && m.VTEP != "" {
+			return m
+		}
+	}
+	return nil
+}
+
+// tagged: the frame carries an 802.1Q tag on a trunk port, unless the VLAN is
+// the native one.
+func tagged(d *Device, port string, vlan int64) bool {
+	if d == nil {
+		return false
+	}
+	for _, p := range d.Ports {
+		if p.Name == port && p.Iface != nil && p.Iface.Switchport != nil {
+			sp := p.Iface.Switchport
+			return sp.Mode == "Trunk" && sp.NativeVLAN != vlan
+		}
+	}
+	return false
+}
+
+// underlay is the routed fabric: Devices joined by OSPF adjacencies that are up.
+type underlayGraph map[string][]adj
+
+func (g *Graph) underlay() underlayGraph {
+	u := underlayGraph{}
+	for _, s := range g.Sessions {
+		if s.Proto != "ospf" || s.State != SessionUp || s.Link == "" {
+			continue
+		}
+		u[s.A.Node] = append(u[s.A.Node], adj{to: s.B.Node, port: s.A.Port, peerPort: s.B.Port, link: s.Link})
+		u[s.B.Node] = append(u[s.B.Node], adj{to: s.A.Node, port: s.B.Port, peerPort: s.A.Port, link: s.Link})
+	}
+	for k := range u {
+		sort.Slice(u[k], func(i, j int) bool { return u[k][i].to+u[k][i].port < u[k][j].to+u[k][j].port })
+	}
+	return u
+}
+
+type step struct{ node, in, out, link string }
+
+// paths lists every shortest path (by hop count) between two Devices, up to
+// maxPaths.
+func (u underlayGraph) paths(a, b string) [][]step {
+	dist := map[string]int{a: 0}
+	queue := []string{a}
+	for len(queue) > 0 {
+		n := queue[0]
+		queue = queue[1:]
+		for _, e := range u[n] {
+			if _, ok := dist[e.to]; !ok {
+				dist[e.to] = dist[n] + 1
+				queue = append(queue, e.to)
+			}
+		}
+	}
+	if _, ok := dist[b]; !ok {
+		return nil
+	}
+	var out [][]step
+	var walk func(n, in string, acc []step)
+	walk = func(n, in string, acc []step) {
+		if len(out) >= maxPaths {
+			return
+		}
+		if n == b {
+			out = append(out, append(append([]step{}, acc...), step{node: n, in: in}))
+			return
+		}
+		for _, e := range u[n] {
+			if dist[e.to] == dist[n]+1 && dist[e.to] <= dist[b] {
+				walk(e.to, e.peerPort, append(acc, step{node: n, in: in, out: e.port, link: e.link}))
+			}
+		}
+	}
+	walk(a, "", nil)
+	return out
+}
+
+// dci is the stretch between two border gateways: over their interconnect
+// links to the unmanaged DCI router, and on to the other gateway.
+func (g *Graph) dci(a, b *SegmentMember, vni int64, vx func(x, y string) []*Header) []*Hop {
+	devs := map[string]*Device{}
+	for _, d := range g.Devices {
+		devs[d.ID] = d
+	}
+	dciPort := func(m *SegmentMember) (port, ext, extPort, link string) {
+		d := devs[m.Device]
+		if d == nil || d.Overlay == nil || d.Overlay.BGW == nil {
+			return
+		}
+		for _, l := range g.Links {
+			for _, e := range [][2]Endpoint{{l.A, l.B}, {l.B, l.A}} {
+				if e[0].Node == m.Device && contains(d.Overlay.BGW.Interconnect, e[0].Port) && strings.HasPrefix(e[1].Node, "ext:") {
+					return e[0].Port, e[1].Node, e[1].Port, l.ID
+				}
+			}
+		}
+		return
+	}
+	pa, xa, xpa, la := dciPort(a)
+	pb, xb, xpb, lb := dciPort(b)
+	if pa == "" || pb == "" {
+		return nil
+	}
+	hs := vx(a.VTEP, b.VTEP)
+	hops := []*Hop{{Node: a.Device, Out: pa, Link: la, Headers: hs}}
+	if xa == xb {
+		hops = append(hops, &Hop{Node: xa, In: xpa, Out: xpb, Link: lb, Role: "DCI (not managed)", Headers: hs,
+			Action: fmt.Sprintf("routes the outer packet %s → %s between the sites", a.VTEP, b.VTEP)})
+	} else {
+		hops = append(hops, &Hop{Node: xa, In: xpa, Role: "DCI (not managed)", Headers: hs, Action: "routes the outer packet towards the other site"},
+			&Hop{Node: xb, Out: xpb, Link: lb, Role: "DCI (not managed)", Headers: hs, Action: "routes the outer packet to the gateway"})
+	}
+	hops = append(hops, &Hop{Node: b.Device, In: pb})
+	return hops
+}
+
+// bum: how broadcasts and unknown unicast (an ARP request) reach the other
+// VTEPs of the segment in the domain.
+func (g *Graph) bum(s *Segment, src *SegmentMember) *BUM {
+	b := &BUM{}
+	for _, m := range s.Members {
+		if m.Device != src.Device && m.Domain == src.Domain && m.VTEP != "" {
+			b.Receivers = append(b.Receivers, nodeShort(m.Device))
+		}
+	}
+	if s.Group == "" {
+		b.Mode = "ingress-replication"
+		b.Text = fmt.Sprintf("an ARP request or other broadcast is copied by %s to each VTEP of the segment (%s), one unicast VXLAN packet each", nodeShort(src.Device), strings.Join(b.Receivers, ", "))
+		return b
+	}
+	b.Mode, b.Group = "multicast", s.Group
+	for _, d := range g.Devices {
+		if d.Routing != nil && len(d.Routing.RP) > 0 && (d.Overlay != nil && d.Overlay.Domain == src.Domain || sameDomain(g, d.ID, src.Device)) {
+			b.RP = append(b.RP, d.Name)
+		}
+	}
+	b.Text = fmt.Sprintf("an ARP request or other broadcast is wrapped once with outer destination %s (the segment's multicast group); PIM delivers it through the rendezvous point%s to every VTEP that joined the group (%s)",
+		s.Group, map[bool]string{true: " (" + strings.Join(b.RP, ", ") + ")", false: ""}[len(b.RP) > 0], strings.Join(b.Receivers, ", "))
+	return b
+}
+
+// sameDomain: a device without a VTEP (a spine) is in the domain of the
+// devices it has EVPN sessions with.
+func sameDomain(g *Graph, dev, other string) bool {
+	var dom string
+	for _, d := range g.Devices {
+		if d.ID == other && d.Overlay != nil {
+			dom = d.Overlay.Domain
+		}
+	}
+	for _, s := range g.Sessions {
+		if s.Proto != "bgp" || !contains(s.Info, "L2VPN EVPN") {
+			continue
+		}
+		for _, e := range [][2]string{{s.A.Node, s.B.Node}, {s.B.Node, s.A.Node}} {
+			if e[0] == dev {
+				for _, d := range g.Devices {
+					if d.ID == e[1] && d.Overlay != nil && d.Overlay.Domain == dom {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}

@@ -52,6 +52,26 @@ function errText(e: unknown): string {
 const deviceList = h("div", { class: "devices" });
 const clusterList = h("div", { class: "devices cluster" });
 const clusterInfo = h("div", { class: "muted small cluster-info" }, "not loaded");
+// The cluster list groups Devices by the label the Topology groups by (an AZ
+// or site), each group collapsible, with a filter: a real fabric can have
+// hundreds of Devices.
+const clusterFilter = h("input", { class: "cluster-filter", type: "search", placeholder: "Filter devices", title: "Show the Devices whose name, address, provider or labels contain this" }) as HTMLInputElement;
+clusterFilter.addEventListener("input", () => renderDevices());
+const clusterTools = h("div", { class: "row cluster-tools" }, clusterFilter,
+  h("button", { class: "small icon", title: "Collapse every group", onclick: () => { setCollapsed(clusterGroups(), true); } }, "⊟"),
+  h("button", { class: "small icon", title: "Expand every group", onclick: () => { setCollapsed(clusterGroups(), false); } }, "⊞"));
+const groupLabel = () => { try { return localStorage.getItem("canopy.topo.groupKey") ?? ""; } catch { return ""; } };
+function collapsedGroups(): Set<string> {
+  try { return new Set(JSON.parse(localStorage.getItem("canopy.cluster.collapsed") ?? "[]")); } catch { return new Set(); }
+}
+function setCollapsed(groups: string[], on: boolean) {
+  const c = collapsedGroups();
+  for (const g of groups) { if (on) c.add(g); else c.delete(g); }
+  try { localStorage.setItem("canopy.cluster.collapsed", JSON.stringify([...c])); } catch { /* unavailable */ }
+  renderDevices();
+}
+const groupOf = (d: Device) => { const k = groupLabel(); return k ? d.k8s?.labels?.[k] || `(no ${k.split("/").pop()})` : ""; };
+const clusterGroups = () => [...new Set(devices.filter((x) => x.k8s).map(groupOf))];
 
 // Two workspaces: Devices (plain gNMI: your devices, schema, data, snapshots)
 // and network-operator (a cluster's Devices and resources, verify, fixtures).
@@ -68,7 +88,7 @@ const clusterSection = h("div", { class: "ws-section" },
   h("div", { class: "row between cluster-head" }, h("div", { class: "muted small section-label" }, "Cluster", help("cluster")),
     h("div", { class: "row" }, h("button", { class: "small icon", title: "Reload Devices", onclick: () => loadCluster() }, "↻"),
       h("button", { class: "small icon", title: "Cluster settings", onclick: () => clusterSettings() }, "⚙"))),
-  clusterInfo, clusterList);
+  clusterInfo, clusterTools, clusterList);
 // Full-height column on the far left, like vertical tabs.
 const devicePanel = h("aside", { class: "device-panel" },
   h("div", { class: "brand-row" }, h("div", { class: "brand" }, "Canopy"), h("div", { class: "muted small", id: "build" }),
@@ -169,6 +189,15 @@ const opTab = operatorTab({
 const topoTab = topologyTab({
   options: () => opOptions(),
   openDevice: (ns, name) => { const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name); if (d) { activeOpTab = "Resources"; selectCluster(d); showTab("Resources"); } else toast(`${ns}/${name} isn't in the cluster list; reload it`, "err"); },
+  groupingChanged: () => renderDevices(),
+  // a gNMI session to a cluster Device, connecting it (read-only) when needed
+  session: async (ns, name) => {
+    const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name);
+    if (!d) throw new Error(`${ns}/${name} isn't in the cluster list; reload it`);
+    if (!d.session) await connectDevice(d, false);
+    if (!d.session) throw new Error(d.error || `couldn't connect to ${name}`);
+    return d.session.id;
+  },
 });
 const snaps = snapshotsTab({ session: () => S.session, paths: () => markedPaths(), type: () => typeSel.value });
 type Tab = typeof tabs[number] | typeof opTabs[number];
@@ -381,7 +410,7 @@ interface Device {
   state: "off" | "busy" | "on" | "err";
   error?: string;
   password?: string;
-  k8s?: { namespace: string; name: string; ready: string; paused: boolean; provider: string; tls?: boolean; address?: string; hostname?: string; manufacturer?: string; model?: string; firmware?: string };
+  k8s?: { namespace: string; name: string; labels?: Record<string, string>; ready: string; paused: boolean; provider: string; tls?: boolean; address?: string; hostname?: string; manufacturer?: string; model?: string; firmware?: string };
 }
 const devices: Device[] = [];
 let selectedKey = "";
@@ -424,7 +453,7 @@ function renderDevices() {
   if (!local.length) {
     deviceList.append(h("p", { class: "muted small pad" }, "No devices yet. Use + Connect device."));
   }
-  for (const d of devices.filter((x) => x.k8s)) clusterList.append(clusterRow(d));
+  renderClusterList();
   updateOpLabel();
   for (const d of local) {
     const on = d.state === "on";
@@ -455,6 +484,39 @@ function renderDevices() {
     row.addEventListener("dblclick", () => { if (d.state === "off" || d.state === "err") connectDevice(d); });
     deviceList.append(row);
   }
+}
+
+// renderClusterList draws the cluster Devices, grouped by the Topology's group
+// label when one is set, and filtered.
+function renderClusterList() {
+  const q = clusterFilter.value.trim().toLowerCase();
+  const all = devices.filter((x) => x.k8s);
+  const match = (d: Device) => !q || [d.name, d.target.address, d.k8s!.provider, ...Object.entries(d.k8s!.labels ?? {}).map(([k, v]) => k + "=" + v)]
+    .some((x) => x.toLowerCase().includes(q));
+  const shown = all.filter(match);
+  clusterTools.hidden = all.length < 2;
+  if (!groupLabel()) {
+    for (const d of shown) clusterList.append(clusterRow(d));
+  } else {
+    const groups = new Map<string, Device[]>();
+    for (const d of shown) (groups.get(groupOf(d)) ?? groups.set(groupOf(d), []).get(groupOf(d))!).push(d);
+    const collapsed = collapsedGroups();
+    const names = [...groups.keys()].sort((a, b) => (a.startsWith("(no ") ? 1 : 0) - (b.startsWith("(no ") ? 1 : 0) || a.localeCompare(b));
+    for (const g of names) {
+      const ds = groups.get(g)!;
+      // a filter opens the groups it matches in
+      const closed = collapsed.has(g) && !q;
+      const ready = ds.filter((d) => d.k8s!.ready === "True").length;
+      const hasSel = ds.some((d) => d.key === selectedClusterKey);
+      const head = h("button", { class: "cluster-group" + (closed ? " closed" : "") + (hasSel ? " has-sel" : ""), title: closed ? "Expand" : "Collapse",
+        "aria-expanded": String(!closed), onclick: () => setCollapsed([g], !closed) },
+        h("span", { class: "caret" }, closed ? "▸" : "▾"), h("span", { class: "grow" }, g),
+        h("span", { class: "muted small" }, `${ready}/${ds.length} ready`));
+      clusterList.append(head);
+      if (!closed) for (const d of ds) clusterList.append(clusterRow(d));
+    }
+  }
+  if (q && !shown.length) clusterList.append(h("p", { class: "muted small pad" }, `No Device matches "${clusterFilter.value}".`));
 }
 
 // clusterRow is a network-operator Device in the network-operator workspace:
@@ -579,7 +641,7 @@ async function loadCluster(): Promise<string> {
       Object.assign(d, {
         name: `${x.namespace}/${x.name}`, target: { address: x.address, jumps: clusterJumps() },
         description: `${x.provider}\nphase ${x.phase ?? "?"}`,
-        k8s: { namespace: x.namespace, name: x.name, ready: x.ready, paused: x.paused, provider: x.provider, tls: x.tls, address: x.address,
+        k8s: { namespace: x.namespace, name: x.name, labels: x.labels, ready: x.ready, paused: x.paused, provider: x.provider, tls: x.tls, address: x.address,
           hostname: x.hostname, manufacturer: x.manufacturer, model: x.model, firmware: x.firmware },
       });
       devices.push(d);

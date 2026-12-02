@@ -538,6 +538,26 @@ Canopy features:
     the operator's webhooks without storing anything, and returns the changed
     fields; the UI applies only after a dry run of the same change passed. Objects
     carrying kubectl's last-applied annotation are flagged as kept in files.
+  - Comparison with the devices (phase 5): Verify run for every object of a Device
+    (or of all Devices), over read-only gNMI, the results painted on the drawing.
+    Verify picks the fixture that tests the kind (its last resource) and best
+    matches the live spec; leaves the fixture writes for the resources the object
+    depends on, and leaves depending on fields the object doesn't set, are skipped;
+    list indexes in fixture paths are turned into keys from the element's own
+    leaves. Its precision is bounded by how well the operator's fixtures map onto
+    live objects; what it can't map is reported, not counted as drift.
+  - Path trace (phase 6a, `trace.go`, `/api/operator/trace`): a frame on a segment
+    from one port to another, hop by hop: local bridging, VXLAN encapsulation at the
+    ingress VTEP, every equal-cost underlay path over the OSPF adjacencies that are
+    up, decapsulation, and between EVPN domains the border gateways' re-encapsulation
+    over the DCI; the header stack on each stretch; how broadcasts (ARP) travel
+    (multicast group and rendezvous point, or ingress replication). Computed from the
+    cluster only. The hosts behind the ports can be found in the devices' MAC tables
+    (NX-OS, read-only gNMI).
+  - Lab captures (phase 6b): `capture-path.sh` (lab tooling, outside the repository)
+    pings between host containers and captures on every link; its JSON
+    (`canopy-captures/v1`) loaded into a trace marks the links frames really crossed,
+    per direction, and which computed paths they took.
 
 #### Two connection modes
 
@@ -840,8 +860,10 @@ M1 is useful on its own: it already replaces most ad-hoc `gnmic` exploration.
   ESI/vPC. Border gateways are modelled from `BorderGateway` but untested against
   a live cluster until the operator's Cisco BGW support lands. Phase 2 (controls) done
   (2026-12-02): dry runs verified against the devlab cluster; applying changes is
-  up to the human (M8-CTL cases). Phases 5 and 6 open; 6b needs host containers in
-  the lab (now there).
+  up to the human (M8-CTL cases). Phases 5 and 6 done (2026-12-02): the comparison
+  run against a devlab leaf; a trace host01 → host02 matched a lab capture (both
+  spines used, VNI 100010 on the fabric links, VLAN 10 on the host links). Open:
+  MAC lookup for SR Linux, and captures for other labs than devlab.
 
 Earlier status (2026-11-12): M1 done. M2 partly done (`internal/models`): `github` sources
 versioned by tags (tarball, SR Linux, OpenConfig) or folders (Trees API plus raw files,

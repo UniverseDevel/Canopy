@@ -154,6 +154,7 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("POST /api/operator/object/patch", s.opObjPatch)
 	api.HandleFunc("POST /api/operator/object/delete", s.opObjDelete)
 	api.HandleFunc("POST /api/operator/object/pause", s.opObjPause)
+	api.HandleFunc("POST /api/operator/trace", s.opTrace)
 	api.HandleFunc("POST /api/operator/pause", s.opPause)
 	api.HandleFunc("POST /api/operator/verify", s.opVerify)
 	api.HandleFunc("POST /api/fixtures/list", s.fxList)

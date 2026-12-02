@@ -192,7 +192,7 @@ export interface RepoInfo { current?: string; recent: string[]; inUse?: string; 
 
 export interface OpOptions { kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; operatorRepo?: string; timeoutSec?: number; direct?: boolean }
 export interface Condition { type: string; status: string; reason?: string; message?: string }
-export interface K8sDevice { namespace: string; name: string; provider: string; address: string; phase?: string; paused: boolean; ready: string; conditions: Condition[]; tls: boolean; hostname?: string; manufacturer?: string; model?: string; firmware?: string }
+export interface K8sDevice { namespace: string; name: string; labels?: Record<string, string>; provider: string; address: string; phase?: string; paused: boolean; ready: string; conditions: Condition[]; tls: boolean; hostname?: string; manufacturer?: string; model?: string; firmware?: string }
 export interface K8sResource { kind: string; resource: string; version?: string; namespace: string; name: string; ready: string; paused: boolean; conditions: Condition[]; spec?: Record<string, unknown>; generation: number; observedGeneration: number }
 export interface Sample { id: string; file: string; vendor: string; kind: string; name: string; apiVersion: string; secrets?: string[]; yaml: string; applied: boolean; otherDevice?: string; notServed?: boolean }
 export interface VerifyLeaf { path: string; expected?: unknown; actual?: unknown; status: string; from?: string; fixturePath?: string; fixtureValue?: unknown }
@@ -242,6 +242,15 @@ export interface TopoGraph {
   sessions: TopoSession[]; segments: TopoSegment[];
 }
 
+// Path trace (Topology phase 6a), computed from the cluster's objects.
+export interface TraceEnd { node: string; port: string }
+export interface TraceHeader { layer: string; text: string; outer?: boolean }
+export interface TraceHop { node: string; in?: string; out?: string; link?: string; role: string; action: string; headers: TraceHeader[]; wrap?: string }
+export interface TraceResult {
+  vni: number; vlan?: number; from: TraceEnd; to: TraceEnd; kind: string; blocked?: string; paths: TraceHop[][]; notes?: string[];
+  bum?: { mode: string; group?: string; rp?: string[]; receivers?: string[]; text: string };
+}
+
 // Editing one operator object (Topology controls).
 export interface ObjRef { group: string; kind: string; namespace: string; name: string }
 export interface EditResult { dryRun: boolean; resourceVersion?: string; spec?: Record<string, unknown>; specYaml?: string; changes: { path: string; old?: string; new?: string }[] }
@@ -249,6 +258,8 @@ export interface EditResult { dryRun: boolean; resourceVersion?: string; spec?: 
 export const opApi = {
   topology: (options: OpOptions, namespace = "") =>
     call<{ context: string; graph: TopoGraph; time: string }>("POST", "/api/operator/topology", { options, namespace }),
+  trace: (options: OpOptions, vni: number, from: TraceEnd, to: TraceEnd) =>
+    call<{ trace: TraceResult; time: string }>("POST", "/api/operator/trace", { options, vni, from, to }),
   objGet: (options: OpOptions, ref: ObjRef) =>
     call<{ spec: string; resourceVersion: string }>("POST", "/api/operator/object/get", { options, ref }),
   objUpdate: (options: OpOptions, ref: ObjRef, resourceVersion: string, spec: string, dryRun: boolean) =>

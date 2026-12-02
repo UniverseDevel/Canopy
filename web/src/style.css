@@ -695,3 +695,36 @@ tr.muted td { color: var(--muted); }
 .edit-out .ok { color: var(--ok); }
 .warn-box { border-left: 3px solid #e0a03a; background: #e0a03a1a; padding: 6px 10px; border-radius: 4px; }
 .warn-box ul { margin: 4px 0 0 18px; padding: 0; }
+.topo-status { position: absolute; top: 6px; right: 10px; pointer-events: none; background: color-mix(in srgb, var(--panel) 85%, transparent); padding: 1px 6px; border-radius: 4px; transition: opacity .2s; }
+.topo-status.busy { opacity: .45; }
+
+/* Topology: comparison with the devices */
+.topo-cmp { font-size: 11px; font-weight: 600; }
+.topo-cmp.pass { fill: #2f9e6e; } .topo-cmp.fail { fill: #d9534f; } .topo-cmp.busy { fill: var(--muted); font-weight: 400; }
+.topo-port.drift rect { stroke: #d9534f; stroke-width: 3; stroke-dasharray: 3 2; }
+.cmp-tag.cmp-pass { background: #2f9e6e22; color: #1f7a5a; } .cmp-tag.cmp-fail { background: #d9534f22; color: var(--err); }
+.cmp-tag.cmp-unknown, .cmp-tag.cmp-stale, .cmp-tag.cmp-error { background: #e0a03a22; color: #a8650f; }
+.cmp-tag.cmp-na { background: #9aa1ad22; color: var(--muted); }
+
+/* Cluster list: groups and filter */
+.cluster-tools { gap: 4px; margin: 4px 0; }
+.cluster-filter { flex: 1; min-width: 0; }
+.cluster-group { display: flex; width: 100%; align-items: center; gap: 6px; padding: 4px 6px; margin-top: 6px; border: 0; border-bottom: 1px solid var(--line);
+  background: none; color: var(--text); font-weight: 600; font-size: 12px; text-align: left; cursor: pointer; }
+.cluster-group:hover { background: var(--panel); }
+.cluster-group .caret { width: 1em; color: var(--muted); }
+.cluster-group.closed.has-sel { color: var(--accent); }
+
+/* Topology: frame trace */
+.trace-path { fill: none; stroke: #e0a400; stroke-width: 6; stroke-linecap: round; stroke-linejoin: round; opacity: .55; pointer-events: none; }
+.trace-dot { fill: #e0a400; stroke: var(--bg); stroke-width: 2; pointer-events: none; }
+.trace-hop { border-left: 3px solid var(--line); padding: 4px 0 6px 10px; margin: 6px 0; }
+.trace-hop.wrap-encap { border-left-color: #3b7dd8; } .trace-hop.wrap-decap { border-left-color: #2f9e6e; } .trace-hop.wrap-reencap { border-left-color: #c0612b; }
+.trace-hop-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.trace-n { display: inline-block; min-width: 1.6em; text-align: center; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); font-size: 11px; }
+.trace-wrap { background: #3b7dd822; color: #3b7dd8; }
+.hdr-stack { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; }
+.hdr { font: 11.5px var(--mono); padding: 2px 6px; border-radius: 3px; background: var(--panel); border: 1px solid var(--line); }
+.hdr.outer { background: #3b7dd81a; border-color: #3b7dd855; }
+.cap-seen { fill: none; stroke-width: 3; stroke-dasharray: 2 6; stroke-linecap: round; stroke: #9aa1ad; pointer-events: stroke; }
+.cap-seen.fwd { stroke: #2f9e6e; } .cap-seen.rev { stroke: #3b7dd8; } .cap-seen.fwd.rev { stroke: #8e5bd0; }
