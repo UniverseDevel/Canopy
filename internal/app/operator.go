@@ -212,16 +212,33 @@ func (s *Service) Verify(ctx context.Context, o OperatorOptions, id, kind, ns, n
 	if err != nil {
 		return nil, err
 	}
-	var fx *fixtures.Fixture
-	for _, f := range all {
-		if f.CR(v.Resource.Kind) == nil && f.CR(kind) == nil {
-			continue
+	fk := v.Resource.Kind
+	if fk == "" {
+		fk = kind
+	}
+	// the fixture that tests this kind and best matches the resource's shape;
+	// one chosen by name wins
+	fx, alternates := fixtures.Pick(all, fk, spec)
+	if fixtureName != "" {
+		var named *fixtures.Fixture
+		var rest []string
+		for _, f := range all {
+			if f.CR(fk) == nil {
+				continue
+			}
+			if f.File == fixtureName {
+				named = f
+			} else {
+				rest = append(rest, f.File)
+			}
 		}
-		if fx == nil && (fixtureName == "" || f.File == fixtureName) {
-			fx = f
-		} else {
-			v.Alternates = append(v.Alternates, f.File)
+		if named != nil {
+			fx, alternates = named, rest
 		}
+	}
+	v.Alternates = alternates
+	if fx != nil && !strings.EqualFold(fx.Primary(), fk) {
+		v.Reasons = append(v.Reasons, fmt.Sprintf("no fixture tests %s on its own; %s tests %s and also writes that one's leaves", fk, fx.File, fx.Primary()))
 	}
 	if fx == nil {
 		return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "no fixture for %s in %s", kind, provider).
@@ -273,7 +290,39 @@ func (s *Service) Verify(ctx context.Context, o OperatorOptions, id, kind, ns, n
 			check = append(check, l)
 		}
 	}
+	check = keyIndexed(check)
+	// leaves the fixture writes for the resources this one depends on (the BGP
+	// of a BGP peer) belong to those: the fixtures testing them write them too
+	if !deleted {
+		dep := fx.DependencyPaths(all, fk)
+		// a list element holding a dependency's leaf is that dependency's
+		depElem := map[string]string{}
+		for i := range check {
+			if k, ok := dep[fixtures.NormPath(check[i].FixturePath)]; ok && check[i].Skip == "" {
+				check[i].Skip = "written for the " + k + " this resource depends on"
+				if e := elemOf(check[i].Path); e != "" {
+					depElem[e] = k
+				}
+			}
+		}
+		for i := range check {
+			if k, ok := depElem[elemOf(check[i].Path)]; ok && check[i].Skip == "" {
+				check[i].Skip = "written for the " + k + " this resource depends on"
+			}
+		}
+		if diff := fixtures.BoolDiff(fx, fk, spec); len(diff) > 0 {
+			v.Reasons = append(v.Reasons, "on/off fields differ from the fixture's ("+strings.Join(diff, ", ")+"): leaves they control can't be mapped and may show as mismatches")
+		}
+	}
+	extra := fixtures.ExtraValues(fx, fk, spec)
+	skipped := 0
 	for _, l := range check {
+		if l.Skip != "" && !deleted {
+			// depends on config this resource doesn't have: not comparable
+			v.Leaves = append(v.Leaves, VerifyLeaf{Path: l.Path, Expected: l.Value, Status: "skipped", Actual: l.Skip, FixturePath: l.FixturePath, FixtureValue: l.FixtureValue})
+			skipped++
+			continue
+		}
 		actual, found, err := readLeaf(ctx, s, id, l.Path)
 		vl := VerifyLeaf{Path: l.Path, Expected: l.Value, From: l.From, Actual: actual, FixturePath: l.FixturePath, FixtureValue: l.FixtureValue}
 		switch {
@@ -285,22 +334,33 @@ func (s *Service) Verify(ctx context.Context, o OperatorOptions, id, kind, ns, n
 			vl.Status = "present"
 		case deleted:
 			vl.Status = "ok"
+		case !found && fmt.Sprint(l.Value) == "DME_UNSET_PROPERTY_MARKER":
+			vl.Status = "ok" // NX-OS's "unset": absent is the same
 		case !found:
 			vl.Status = "missing"
 		case equal(l.Value, actual):
 			vl.Status = "ok"
+		case !deleted && extra[fmt.Sprint(actual)] != "":
+			// the resource sets a field the fixture doesn't, and the device
+			// has its value: the fixture's default isn't what to expect
+			vl.Status, vl.From = "ok", extra[fmt.Sprint(actual)]+" (not in the fixture)"
 		default:
 			vl.Status = "mismatch"
 		}
 		v.Leaves = append(v.Leaves, vl)
 	}
-	ok := len(v.Leaves) > 0
-	others := 0
+	ok := len(v.Leaves) > skipped
+	others, unread, wrong := 0, 0, 0
 	for _, l := range v.Leaves {
 		switch {
+		case l.Status == "skipped":
 		case l.Status == "other":
 			others++
+		case l.Status == "error":
+			unread++
+			ok = false
 		case l.Status != "ok":
+			wrong++
 			ok = false
 		}
 	}
@@ -319,8 +379,15 @@ func (s *Service) Verify(ctx context.Context, o OperatorOptions, id, kind, ns, n
 	case len(v.Leaves) == 0:
 		v.Verdict = "unknown"
 		v.Reasons = append(v.Reasons, "the fixture defines no device leaves to check")
+	case len(v.Leaves) == skipped:
+		v.Verdict = "unknown"
+		v.Reasons = append(v.Reasons, "every leaf of the fixture depends on config this resource doesn't set")
 	case ok && len(v.Reasons) == 0:
 		v.Verdict = "pass"
+	case wrong == 0 && unread > 0 && len(v.Reasons) == 0:
+		// nothing differs; some leaves just couldn't be read
+		v.Verdict = "unknown"
+		v.Reasons = append(v.Reasons, fmt.Sprintf("%d leaf(s) couldn't be read from the device; the rest match", unread))
 	default:
 		v.Verdict = "fail"
 	}
@@ -331,6 +398,14 @@ func (s *Service) Verify(ctx context.Context, o OperatorOptions, id, kind, ns, n
 	v.ElapsedMs = time.Since(start).Milliseconds()
 	s.Log.Info("verify", "kind", kind, "name", name, "device", v.Device, "fixture", v.Fixture, "verdict", v.Verdict)
 	return v, nil
+}
+
+// elemOf is a path up to its last list element ("/a/L-list[k=v]").
+func elemOf(p string) string {
+	if i := strings.LastIndex(p, "]"); i >= 0 {
+		return p[:i+1]
+	}
+	return ""
 }
 
 func readLeaf(ctx context.Context, s *Service, id, path string) (any, bool, error) {
