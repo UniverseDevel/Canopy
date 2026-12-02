@@ -102,14 +102,10 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	static, _ := fs.Sub(dist, "dist")
 	files := http.FileServer(http.FS(static))
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		if !s.validToken(r.URL.Query().Get("token")) {
-			http.Error(w, "Forbidden: open the URL printed by 'canopy ui', including its token.", http.StatusForbidden)
-			return
-		}
-		files.ServeHTTP(w, r)
-	})
+	mux.HandleFunc("GET /{$}", s.index(files))
 	mux.Handle("GET /assets/", files)
+	// outside the guard: the page asks for the token with its cookie
+	mux.HandleFunc("GET /api/session", s.session)
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/info", s.info)

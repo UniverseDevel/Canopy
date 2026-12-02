@@ -73,12 +73,26 @@ export interface Target {
 export interface GenCommand { title: string; text: string; note?: string }
 export interface GenOutput { shell: string; commands: GenCommand[] }
 
-const token = new URLSearchParams(location.search).get("token") ?? "";
+// The server keeps the token in a cookie (the address bar shows no token) and
+// hands it to the page once; the API still wants it in a header.
+let tokenP: Promise<string> | null = null;
+function sessionToken(): Promise<string> {
+  const inUrl = new URLSearchParams(location.search).get("token");
+  if (inUrl) return Promise.resolve(inUrl);
+  tokenP ??= fetch("/api/session")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => d?.token ?? "")
+    .catch(() => "");
+  // a failed read is tried again on the next call
+  tokenP.then((t) => { if (!t) tokenP = null; });
+  return tokenP;
+}
 
 async function call<T>(method: string, url: string, body?: unknown, exact = false): Promise<T> {
+  const token = await sessionToken();
   const res = await fetch(url, {
     method,
-    headers: { "X-Canopy-Token": token, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+    headers: { "X-Canopy-Token": token,...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
     body: body !== undefined ? stringify(body, 0) : undefined,
   });
   const text = await res.text();

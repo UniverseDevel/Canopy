@@ -66,9 +66,11 @@ canopy tui --conn leaf1
 ```
 
 `canopy ui` opens the browser at `http://127.0.0.1:<port>/?token=…`; it only listens on
-the loopback interface and refuses requests without the token. The token is new on every
-start unless `CANOPY_UI_TOKEN` sets it (at least 16 characters, for example
-`openssl rand -hex 16`), which keeps the URL the same across restarts. `canopy tui` is the same
+the loopback interface and refuses requests without the token. The first visit moves the
+token into a cookie and leaves the plain `http://127.0.0.1:<port>/` in the address bar.
+The token is new on every start unless `CANOPY_UI_TOKEN` sets it (at least 16 characters,
+for example `openssl rand -hex 16`); then the cookie stays valid across restarts and the
+plain address can be bookmarked. `canopy tui` is the same
 browsing in the terminal (for example over SSH on a jump host): schema tree, search,
 details, reads and the gNMIc command; press `/` to search, space to mark, `g` to read,
 `q` to quit.

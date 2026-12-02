@@ -649,7 +649,9 @@ NX-OS native `System/...`). Fixtures must use the same path style as the provide
 - Single Go binary serves the UI from `go:embed`; opens the default browser
   (`github.com/pkg/browser`).
 - Binds to `127.0.0.1` only; random token in the URL (or a fixed one from
-  `CANOPY_UI_TOKEN`); token required on every API
+  `CANOPY_UI_TOKEN`), moved into an HttpOnly, SameSite=Strict cookie on the first
+  visit; the page reads it from `/api/session` and sends it as a header, which
+  stays required on every API
   call and WebSocket.
 - Frontend kept light: TypeScript with a small bundler (esbuild) or htmx plus small
   islands of JavaScript. No heavy framework is required. Requirements:
