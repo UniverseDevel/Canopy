@@ -666,7 +666,10 @@ NX-OS native `System/...`). Fixtures must use the same path style as the provide
     (the resources referencing the selected Device: pause, verify) and Fixtures (the
     network-operator checkout, build, run). Listing needs only the cluster; verify
     connects to the Device on demand. Cluster settings live in `operator.json`
-    in the config folder, the checkout choice in `operator-repo.json`.
+    in the config folder as named profiles (kubeconfig, context, jump hosts), one
+    active and shown at a time; requests name their profile, and the profile's
+    name keys Device entries and the browser's saved view, so several clusters
+    could later be shown together. The checkout choice is in `operator-repo.json`.
   - Topology tab: the cluster drawn as Devices, ports and links, grouped and
     ranked by Device labels the user picks (site or AZ, role, border gateway);
     clicking anything shows the objects behind it. It reloads every 10 seconds and

@@ -80,6 +80,7 @@ const T = {
       "The network-operator workspace lists network-operator's Device resources from a Kubernetes cluster. Select one to see the resources that configure it (Resources tab); that needs only the cluster.",
       "Verify and Browse in Devices connect to the Device the way the operator does: the address, credentials and CA from the Device's Secrets, so you see exactly what the operator talks to. Browse in Devices opens that connection in the Devices workspace (schema, data, snapshots).",
       "⚙ chooses the kubeconfig, context, and SSH jump hosts for device addresses that are only reachable from the cluster network. Canopy keeps them in its config folder (operator.json). An empty jump field uses the jump host Canopy was started with (`canopy ui --operator-jump`, e.g. from a lab run configuration); tick \"Connect to devices directly\" where devices need no jump host.",
+      "Several clusters: each has a name and its own kubeconfig, context and jump hosts. Pick one in the list above the Devices (\"+ Add cluster…\" adds one; ⚙ edits, renames or removes the one shown). One cluster is shown at a time; each remembers its own view (the selected Device, the Topology's namespace, labels, layer and collapsed groups). A Device of another cluster that is still connected stays in the Devices workspace, tagged with its cluster's name, until you disconnect it.",
     ],
     related: ["operator", "fixtures", "jump"],
     go: { label: "Open network-operator", target: "tab:Resources" },

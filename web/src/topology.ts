@@ -4,6 +4,7 @@
 // resources responsible for it. Read-only: the data is the cluster's (Device
 // status, Interface status and labels); no device is contacted.
 
+import { SCOPED_TOPO, scoped } from "./profile";
 import { api, ApiError, EditResult, ObjRef, opApi, TraceEnd, TraceResult, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
 import { append, clear, h, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
@@ -31,9 +32,11 @@ interface Compared {
   at: Date;
 }
 
+// what describes one cluster's view is kept per cluster profile
+const topoKey = (k: string) => "canopy.topo." + (SCOPED_TOPO.includes(k) ? scoped(k) : k);
 const store = {
-  get(k: string, d = ""): string { try { return localStorage.getItem("canopy.topo." + k) ?? d; } catch { return d; } },
-  set(k: string, v: string) { try { localStorage.setItem("canopy.topo." + k, v); } catch { /* unavailable */ } },
+  get(k: string, d = ""): string { try { return localStorage.getItem(topoKey(k)) ?? d; } catch { return d; } },
+  set(k: string, v: string) { try { localStorage.setItem(topoKey(k), v); } catch { /* unavailable */ } },
 };
 
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -102,7 +105,8 @@ export function topologyTab(ctx: TopoContext) {
 
   // ----- toolbar -----
   const groupKey = h("input", { class: "topo-key", placeholder: "label key", list: "topo-label-keys", value: store.get("groupKey", "") });
-  const roleKey = h("input", { class: "topo-key", placeholder: "label key", list: "topo-label-keys", value: store.get("roleKey", "networking.metal.ironcore.dev/role") });
+  const ROLE_KEY = "networking.metal.ironcore.dev/role";
+  const roleKey = h("input", { class: "topo-key", placeholder: "label key", list: "topo-label-keys", value: store.get("roleKey", ROLE_KEY) });
   const bgwKey = h("input", { class: "topo-key", placeholder: "label key", list: "topo-label-keys", value: store.get("bgwKey", "") });
   const keyList = h("datalist", { id: "topo-label-keys" });
   const unusedChk = h("input", { type: "checkbox", checked: store.get("unused") === "1" });
@@ -110,7 +114,8 @@ export function topologyTab(ctx: TopoContext) {
   const liveChk = h("input", { type: "checkbox", checked: store.get("live", "1") === "1" });
   const layerSel = h("select", { title: "What to draw over the devices" },
     h("option", { value: "physical" }, "Physical"), h("option", { value: "underlay" }, "Underlay"), h("option", { value: "overlay" }, "Overlay"));
-  layerSel.value = { routing: "underlay" }[store.get("layer", "physical")] ?? store.get("layer", "physical");
+  const storedLayer = () => ({ routing: "underlay" } as Record<string, string>)[store.get("layer", "physical")] ?? store.get("layer", "physical");
+  layerSel.value = storedLayer();
   const vniSel = h("select", { title: "Which overlay segment (VNI) to draw" }, h("option", { value: "" }, "all VNIs"));
   const vniLabel = h("label", { class: "small" }, "VNI ", vniSel);
   const layer_ = () => layerSel.value as Layer;
@@ -1820,6 +1825,24 @@ export function topologyTab(ctx: TopoContext) {
   return {
     el,
     refresh() { if (!graph) load(); else { draw(); schedule(); } },
+    // another cluster profile: forget this cluster's graph, take that one's
+    // saved view, and load it when shown
+    profileChanged() {
+      graph = null; context = ""; sel = { t: "cluster" }; fingerprints = null; revision = ""; revNs = "";
+      changed = new Map(); recent.length = 0; trace = null; fitted = false;
+      groupKey.value = store.get("groupKey", ""); roleKey.value = store.get("roleKey", ROLE_KEY); bgwKey.value = store.get("bgwKey", "");
+      layerSel.value = storedLayer();
+      namespaces.clear();
+      const ns = store.get("ns", "");
+      if (ns) namespaces.add(ns);
+      fillNamespaces();
+      nsSel.value = ns;
+      clear(vniSel);
+      vniSel.append(h("option", { value: "" }, "all VNIs"));
+      clear(keyList);
+      status.textContent = "";
+      if (el.isConnected && !el.closest("[hidden]")) load();
+    },
     // a Device picked in the cluster list: select it here too (when drawn)
     showDevice(namespace: string, name: string) {
       const d = graph?.devices.find((y) => y.namespace === namespace && y.name === name);

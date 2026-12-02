@@ -151,6 +151,7 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("GET /api/operator/info", s.opInfo)
 	api.HandleFunc("GET /api/operator/settings", s.opSettingsGet)
 	api.HandleFunc("PUT /api/operator/settings", s.opSettingsPut)
+	api.HandleFunc("POST /api/operator/profile", s.opProfileSelect)
 	api.HandleFunc("POST /api/operator/devices", s.opDevices)
 	api.HandleFunc("POST /api/operator/samples", s.opSamples)
 	api.HandleFunc("POST /api/operator/apply", s.opApply)

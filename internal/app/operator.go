@@ -24,6 +24,13 @@ type OperatorOptions struct {
 	IdentityFiles []string `json:"identityFiles,omitempty"`
 	TimeoutSec    int      `json:"timeoutSec,omitempty"`
 	OperatorRepo  string   `json:"operatorRepo,omitempty"` // for fixtures
+	// Profile names the UI's cluster profile the options come from; the
+	// web server resolves it ("" for the active one) and records it on the
+	// sessions it opens.
+	Profile string `json:"profile,omitempty"`
+	// ProfileErr: the profile asked for doesn't exist (any more); reported
+	// when a cluster is needed, so no other cluster is used instead.
+	ProfileErr string `json:"-"`
 }
 
 type opState struct {
@@ -36,6 +43,9 @@ var op opState
 
 // Operator returns a client for the cluster (cached per kubeconfig and context).
 func (s *Service) Operator(o OperatorOptions) (*k8s.Client, error) {
+	if o.ProfileErr != "" {
+		return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "%s", o.ProfileErr)
+	}
 	// the kubeconfig files' times are part of the key: a kubeconfig written
 	// again (a new cluster port, refreshed credentials) gets a new client
 	key := o.Kubeconfig + "\x00" + o.Context + "\x00" + kubeconfigStamp(o.Kubeconfig)
@@ -113,7 +123,7 @@ func (s *Service) ConnectDevice(ctx context.Context, o OperatorOptions, ns, name
 		}
 		return nil, err
 	}
-	sess.Device = &DeviceRef{Namespace: ns, Name: name, Provider: cr.Provider}
+	sess.Device = &DeviceRef{Namespace: ns, Name: name, Provider: cr.Provider, Profile: o.Profile}
 	return sess, nil
 }
 
@@ -122,6 +132,7 @@ type DeviceRef struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
 	Provider  string `json:"provider"`
+	Profile   string `json:"profile,omitempty"` // the UI's cluster profile
 }
 
 // VerifyLeaf is one checked leaf.
@@ -188,7 +199,7 @@ func (s *Service) Verify(ctx context.Context, o OperatorOptions, id, kind, ns, n
 		if d.Provider != "" && d.Provider != provider {
 			v.Reasons = append(v.Reasons, fmt.Sprintf("the Device's provider changed from %s to %s since Canopy connected; using %s", provider, d.Provider, d.Provider))
 			provider = d.Provider
-			sess.Device = &DeviceRef{Namespace: sess.Device.Namespace, Name: sess.Device.Name, Provider: provider}
+			sess.Device = &DeviceRef{Namespace: sess.Device.Namespace, Name: sess.Device.Name, Provider: provider, Profile: sess.Device.Profile}
 		}
 	}
 	v.Provider = provider

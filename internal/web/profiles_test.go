@@ -1,0 +1,132 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/UniverseDevel/Canopy/internal/app"
+)
+
+func TestOldSettingsBecomeAProfile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CANOPY_CONFIG_DIR", dir)
+	old := `{"kubeconfig": "/home/me/.kube/lab", "context": "kind-lab", "jumps": ["me@jump"]}`
+	if err := os.WriteFile(filepath.Join(dir, "operator.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := readOpConfig()
+	if c.Active != "kind-lab" || len(c.Profiles) != 1 || c.Profiles[0].Kubeconfig != "/home/me/.kube/lab" || c.Profiles[0].Jumps[0] != "me@jump" {
+		t.Fatalf("converted = %+v", c)
+	}
+	// saving writes the new format, without the old top-level fields
+	if err := writeOpSettings(readOpSettings()); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	b, _ := os.ReadFile(filepath.Join(dir, "operator.json"))
+	json.Unmarshal(b, &raw)
+	if raw["kubeconfig"] != nil || raw["active"] != "kind-lab" {
+		t.Fatalf("written = %s", b)
+	}
+	// a context that can't be a name gives "default"
+	if c := normalize(opConfig{opSettings: opSettings{Context: "arn:aws:eks/x"}}); c.Active != defaultProfile {
+		t.Fatalf("active = %q", c.Active)
+	}
+	// nothing saved: no profiles, the 'canopy ui' defaults apply
+	if c := normalize(opConfig{}); c.Active != "" || len(c.Profiles) != 0 {
+		t.Fatalf("empty = %+v", c)
+	}
+}
+
+func TestOptsUseTheProfileAsked(t *testing.T) {
+	t.Setenv("CANOPY_CONFIG_DIR", t.TempDir())
+	s := &Server{OpDefaults: app.OperatorOptions{Jumps: []string{"canopy@127.0.0.1:2222"}}}
+	// no profiles yet: the defaults, and no error
+	if o := s.opts(app.OperatorOptions{}); o.ProfileErr != "" || len(o.Jumps) != 1 {
+		t.Fatalf("no profiles: %+v", o)
+	}
+	err := writeOpConfig(opConfig{Active: "lab", Profiles: []opProfile{
+		{Name: "lab", opSettings: opSettings{Kubeconfig: "lab.yaml"}},
+		{Name: "prod-like", opSettings: opSettings{Kubeconfig: "other.yaml", Context: "c2", Direct: true}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the active one, named on the result (sessions record it)
+	if o := s.opts(app.OperatorOptions{}); o.Kubeconfig != "lab.yaml" || o.Profile != "lab" || len(o.Jumps) != 1 {
+		t.Fatalf("active: %+v", o)
+	}
+	// another by name, whatever is active; its "direct" drops the default jump
+	if o := s.opts(app.OperatorOptions{Profile: "prod-like"}); o.Kubeconfig != "other.yaml" || o.Context != "c2" || len(o.Jumps) != 0 {
+		t.Fatalf("named: %+v", o)
+	}
+	// a profile that's gone: an error when a cluster is needed, never another cluster
+	o := s.opts(app.OperatorOptions{Profile: "gone"})
+	if o.ProfileErr == "" || o.Kubeconfig != "" {
+		t.Fatalf("gone: %+v", o)
+	}
+	if _, err := (&app.Service{}).Operator(o); err == nil {
+		t.Fatal("a missing profile reached a cluster")
+	}
+}
+
+func TestProfileValidation(t *testing.T) {
+	t.Setenv("CANOPY_CONFIG_DIR", t.TempDir())
+	for _, c := range []opConfig{
+		{Profiles: []opProfile{{Name: ""}}},
+		{Profiles: []opProfile{{Name: "a:b"}}},
+		{Profiles: []opProfile{{Name: "a/b"}}},
+		{Profiles: []opProfile{{Name: " a"}}},
+		{Profiles: []opProfile{{Name: "a"}, {Name: "a"}}},
+		{Active: "b", Profiles: []opProfile{{Name: "a"}}},
+	} {
+		// an unknown Active is fixed by normalize, everything else refused
+		if err := writeOpConfig(c); err == nil && c.Active == "" {
+			t.Errorf("accepted %+v", c)
+		}
+	}
+	if err := writeOpConfig(opConfig{Profiles: []opProfile{{Name: "AZ lab #2"}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProfileEndpoints(t *testing.T) {
+	t.Setenv("CANOPY_CONFIG_DIR", t.TempDir())
+	s := &Server{token: testToken, audit: newAudit()}
+	h := s.routes()
+	call := func(method, url string, body any) (*httptest.ResponseRecorder, opConfig) {
+		b, _ := json.Marshal(body)
+		r := httptest.NewRequest(method, url, bytes.NewReader(b))
+		r.Host = "127.0.0.1:8765"
+		r.Header.Set("X-Canopy-Token", testToken)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var c opConfig
+		json.Unmarshal(w.Body.Bytes(), &c)
+		return w, c
+	}
+	w, c := call("PUT", "/api/operator/settings", opConfig{Profiles: []opProfile{{Name: "one", opSettings: opSettings{Context: "c1"}}, {Name: "two"}}})
+	if w.Code != 200 || c.Active != "one" || len(c.Profiles) != 2 {
+		t.Fatalf("put = %d %s", w.Code, w.Body)
+	}
+	if w, c = call("POST", "/api/operator/profile", map[string]string{"name": "two"}); w.Code != 200 || c.Active != "two" {
+		t.Fatalf("select = %d %s", w.Code, w.Body)
+	}
+	if readOpSettings().Context != "" {
+		t.Fatal("the active profile didn't change")
+	}
+	if w, _ = call("POST", "/api/operator/profile", map[string]string{"name": "three"}); w.Code == 200 {
+		t.Fatal("selected a profile that doesn't exist")
+	}
+	if w, _ = call("PUT", "/api/operator/settings", opConfig{Profiles: []opProfile{{Name: "x:y"}}}); w.Code == 200 {
+		t.Fatal("saved a bad name")
+	}
+	if _, c = call("GET", "/api/operator/settings", nil); c.Active != "two" {
+		t.Fatalf("get = %+v", c)
+	}
+}

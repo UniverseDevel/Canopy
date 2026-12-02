@@ -82,9 +82,11 @@ In the UI:
   resources: the resources that configure the selected one (pause, verify), the
   network-operator **samples** to apply to it or delete again (like Tilt's sample
   buttons, but for any Device), and test fixtures. They meet in two places: **Browse in Devices** opens a cluster Device's
-  connection in the Devices workspace, and fixtures are built from snapshots. The
-  cluster settings (kubeconfig, context, jump hosts) are kept in Canopy's config
-  folder (`operator.json`).
+  connection in the Devices workspace, and fixtures are built from snapshots. Several
+  clusters can be set up, each by name with its own kubeconfig, context and jump hosts,
+  and switched in the side panel; they're kept in Canopy's config folder
+  (`operator.json`), and the browser remembers each cluster's view (selected Device,
+  Topology namespace, labels, layer) separately.
 - A **?** next to each part explains what it is, how to use it, and what it works
   with; the **?** at the top left lists every topic on one page.
 - **Paths are module-qualified** where the module changes

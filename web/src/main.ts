@@ -1,4 +1,4 @@
-import { api, ApiError, catalogApi, GetResult, MatchReport, modelsApi, ModelSource, opApi, OpOptions, reportApi, NodeDetail, Preset, SchemaSummary, Session, SNode, Target, TypeInfo } from "./api";
+import { api, ApiError, catalogApi, GetResult, MatchReport, modelsApi, ModelSource, opApi, OpOptions, OpProfile, reportApi, NodeDetail, Preset, SchemaSummary, Session, SNode, Target, TypeInfo } from "./api";
 import { openConfigDialog } from "./config";
 import { snapshotsTab } from "./snapshots";
 import { operatorTab, shortProvider } from "./operator";
@@ -8,6 +8,7 @@ import { openCatalog } from "./catalog";
 import { openCacheDialog } from "./cachedlg";
 import { fixturesTab } from "./fixtures";
 import { topologyTab } from "./topology";
+import { adoptUnscoped, deviceKey, moveKeys, SCOPED_MAIN, scoped, setCurrentProfile } from "./profile";
 import { $, append, clear, copyText, field, h, modal, secretInput, toast } from "./dom";
 import { Num, stringify } from "./json";
 import { VirtualList } from "./vlist";
@@ -30,9 +31,11 @@ const S = {
   result: null as GetResult | null,
 };
 
+// keys describing one cluster's view are kept per cluster profile
+const mainKey = (k: string) => "canopy." + (SCOPED_MAIN.includes(k) ? scoped(k) : k);
 const store = {
-  get(k: string): string { try { return localStorage.getItem("canopy." + k) ?? ""; } catch { return ""; } },
-  set(k: string, v: string) { try { localStorage.setItem("canopy." + k, v); } catch { /* storage unavailable */ } },
+  get(k: string): string { try { return localStorage.getItem(mainKey(k)) ?? ""; } catch { return ""; } },
+  set(k: string, v: string) { try { localStorage.setItem(mainKey(k), v); } catch { /* storage unavailable */ } },
 };
 
 function errText(e: unknown): string {
@@ -52,6 +55,14 @@ function errText(e: unknown): string {
 const deviceList = h("div", { class: "devices" });
 const clusterList = h("div", { class: "devices cluster" });
 const clusterInfo = h("div", { class: "muted small cluster-info" }, "not loaded");
+// The cluster picker in the NetOp side panel, with "+ Add cluster…".
+const profileSel = h("select", { class: "profile-sel", title: "Cluster: each has its own kubeconfig, context and jump host (⚙)" }) as HTMLSelectElement;
+profileSel.addEventListener("change", () => {
+  const v = profileSel.value;
+  if (v === ":add") { profileSel.value = activeProfile; clusterSettings(true); return; }
+  switchProfile(v);
+});
+profileSel.hidden = true;
 // The cluster list groups Devices by the label the Topology groups by (an AZ
 // or site), each group collapsible, with a filter: a real fabric can have
 // hundreds of Devices.
@@ -60,18 +71,22 @@ clusterFilter.addEventListener("input", () => renderDevices());
 const clusterTools = h("div", { class: "row cluster-tools" }, clusterFilter,
   h("button", { class: "small icon", title: "Collapse every group", onclick: () => { setCollapsed(clusterGroups(), true); } }, "⊟"),
   h("button", { class: "small icon", title: "Expand every group", onclick: () => { setCollapsed(clusterGroups(), false); } }, "⊞"));
-const groupLabel = () => { try { return localStorage.getItem("canopy.topo.groupKey") ?? ""; } catch { return ""; } };
+// the Topology's grouping label (kept per cluster profile, like the rest)
+const groupLabel = () => { try { return localStorage.getItem("canopy.topo." + scoped("groupKey")) ?? ""; } catch { return ""; } };
 function collapsedGroups(): Set<string> {
-  try { return new Set(JSON.parse(localStorage.getItem("canopy.cluster.collapsed") ?? "[]")); } catch { return new Set(); }
+  try { return new Set(JSON.parse(store.get("cluster.collapsed") || "[]")); } catch { return new Set(); }
 }
 function setCollapsed(groups: string[], on: boolean) {
   const c = collapsedGroups();
   for (const g of groups) { if (on) c.add(g); else c.delete(g); }
-  try { localStorage.setItem("canopy.cluster.collapsed", JSON.stringify([...c])); } catch { /* unavailable */ }
+  store.set("cluster.collapsed", JSON.stringify([...c]));
   renderDevices();
 }
 const groupOf = (d: Device) => { const k = groupLabel(); return k ? d.k8s?.labels?.[k] || `(no ${k.split("/").pop()})` : ""; };
-const clusterGroups = () => [...new Set(devices.filter((x) => x.k8s).map(groupOf))];
+// the active cluster's Devices (another cluster's stay only while connected)
+const clusterDevices = () => devices.filter((x) => x.k8s && x.k8s.profile === activeProfile);
+const clusterGroups = () => [...new Set(clusterDevices().map(groupOf))];
+const clusterDevice = (ns: string, name: string) => clusterDevices().find((x) => x.k8s!.namespace === ns && x.k8s!.name === name);
 
 // Two workspaces: Devices (plain gNMI: your devices, schema, data, snapshots)
 // and network-operator (a cluster's Devices and resources, verify, fixtures).
@@ -86,6 +101,7 @@ const devSection = h("div", { class: "ws-section" },
   deviceList);
 const clusterSection = h("div", { class: "ws-section" },
   h("div", { class: "row between cluster-head" }, h("div", { class: "muted small section-label" }, "Cluster", help("cluster")),
+    profileSel,
     h("div", { class: "row" }, h("button", { class: "small icon", title: "Reload Devices", onclick: () => loadCluster() }, "↻"),
       h("button", { class: "small icon", title: "Cluster settings", onclick: () => clusterSettings() }, "⚙"))),
   clusterInfo, clusterTools, clusterList);
@@ -188,10 +204,10 @@ const opTab = operatorTab({
 });
 const topoTab = topologyTab({
   options: () => opOptions(),
-  openDevice: (ns, name) => { const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name); if (d) { activeOpTab = "Resources"; selectCluster(d); showTab("Resources"); } else toast(`${ns}/${name} isn't in the cluster list; reload it`, "err"); },
+  openDevice: (ns, name) => { const d = clusterDevice(ns, name); if (d) { activeOpTab = "Resources"; selectCluster(d); showTab("Resources"); } else toast(`${ns}/${name} isn't in the cluster list; reload it`, "err"); },
   groupingChanged: () => renderDevices(),
   deviceSelected: (ns, name) => {
-    const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name);
+    const d = clusterDevice(ns, name);
     if (!d || d.key === selectedClusterKey) return;
     selectedClusterKey = d.key;
     store.set("cluster.selected", d.key);
@@ -199,7 +215,7 @@ const topoTab = topologyTab({
   },
   // a gNMI session to a cluster Device, connecting it (read-only) when needed
   session: async (ns, name) => {
-    const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name);
+    const d = clusterDevice(ns, name);
     if (!d) throw new Error(`${ns}/${name} isn't in the cluster list; reload it`);
     if (!d.session) await connectDevice(d, false);
     if (!d.session) throw new Error(d.error || `couldn't connect to ${name}`);
@@ -417,7 +433,7 @@ interface Device {
   state: "off" | "busy" | "on" | "err";
   error?: string;
   password?: string;
-  k8s?: { namespace: string; name: string; labels?: Record<string, string>; ready: string; paused: boolean; provider: string; tls?: boolean; address?: string; hostname?: string; manufacturer?: string; model?: string; firmware?: string };
+  k8s?: { profile: string; namespace: string; name: string; labels?: Record<string, string>; ready: string; paused: boolean; provider: string; tls?: boolean; address?: string; hostname?: string; manufacturer?: string; model?: string; firmware?: string };
 }
 const devices: Device[] = [];
 let selectedKey = "";
@@ -481,7 +497,8 @@ function renderDevices() {
       h("div", { class: "dev-main" },
         h("div", { class: "dev-name" }, d.name,
           !d.preset && !d.k8s ? h("span", { class: "tag" }, "not saved") : null,
-          d.k8s ? h("span", { class: "tag", title: "A network-operator Device, connected from the network-operator workspace; it leaves this list when disconnected" }, "cluster") : null),
+          d.k8s ? h("span", { class: "tag", title: `A network-operator Device${d.k8s.profile ? " of the cluster " + d.k8s.profile : ""}, connected from the network-operator workspace; it leaves this list when disconnected` },
+            opProfiles.length > 1 && d.k8s.profile ? d.k8s.profile : "cluster") : null),
         h("div", { class: "muted small dev-sub" }, sub),
         d.state === "err" && d.error ? h("div", { class: "err small dev-sub dev-err", title: d.error + "\n\nClick for the full error in the Console" },
           h("button", { class: "link small", onclick: (ev: Event) => { ev.stopPropagation(); consoleUI.reveal(); } }, "Failed: see Console"), " ", d.error) : null),
@@ -497,7 +514,7 @@ function renderDevices() {
 // label when one is set, and filtered.
 function renderClusterList() {
   const q = clusterFilter.value.trim().toLowerCase();
-  const all = devices.filter((x) => x.k8s);
+  const all = clusterDevices();
   const match = (d: Device) => !q || [d.name, d.target.address, d.k8s!.provider, ...Object.entries(d.k8s!.labels ?? {}).map(([k, v]) => k + "=" + v)]
     .some((x) => x.toLowerCase().includes(q));
   const shown = all.filter(match);
@@ -566,25 +583,70 @@ function selectCluster(d: Device) {
 // ---------- cluster (operator mode) ----------
 
 let opDefaults: OpOptions = {};
-// The cluster settings live in Canopy's config folder (operator.json); the
-// server applies them, so requests don't need to carry them.
-let opSettings: OpOptions = {};
+// The cluster settings live in Canopy's config folder (operator.json): one
+// named profile per cluster, one of them active. The server applies them;
+// requests only name the profile.
+let opSettings: OpOptions = {}; // the active profile's
+let opProfiles: OpProfile[] = [];
+let activeProfile = "";
+
+// applyConfig takes the server's profiles; a different active one switches
+// the view state over to it.
+function applyConfig(active: string | undefined, profiles: OpProfile[] | undefined) {
+  opProfiles = profiles ?? [];
+  const prev = activeProfile;
+  activeProfile = active ?? "";
+  opSettings = opProfiles.find((p) => p.name === activeProfile) ?? {};
+  if (activeProfile) adoptUnscoped(activeProfile);
+  setCurrentProfile(activeProfile);
+  renderProfiles();
+  return prev !== activeProfile;
+}
 
 async function loadOpSettings() {
   try {
     const i = await opApi.info();
     opDefaults = i.defaults ?? {};
-    opSettings = i.settings ?? {};
     // once: move settings an older version kept in this browser
     const kc = store.get("op.kubeconfig"), cx = store.get("op.context"), j = store.get("op.jumps"), id = store.get("op.identity");
-    if ((kc || cx || j || id) && !opSettings.kubeconfig && !opSettings.context && !opSettings.jumps?.length && !opSettings.identityFiles?.length) {
-      opSettings = await opApi.saveSettings({
-        kubeconfig: kc || undefined, context: cx || undefined,
+    if ((kc || cx || j || id) && !i.profiles?.length) {
+      const c = await opApi.saveConfig({ profiles: [{
+        name: cx && !/[:/]/.test(cx) ? cx : "default", kubeconfig: kc || undefined, context: cx || undefined,
         jumps: j ? j.split(",").map((s) => s.trim()).filter(Boolean) : undefined, identityFiles: id ? [id] : undefined,
-      });
+      }] });
+      i.active = c.active; i.profiles = c.profiles;
     }
     for (const k of ["op.kubeconfig", "op.context", "op.jumps", "op.identity"]) store.set(k, "");
+    applyConfig(i.active, i.profiles);
+    selectedClusterKey = store.get("cluster.selected");
+    topoTab.profileChanged();
   } catch { /* shown by loadCluster */ }
+}
+
+function renderProfiles() {
+  clear(profileSel);
+  profileSel.append(...opProfiles.map((p) => h("option", { value: p.name }, p.name)), h("option", { value: ":add" }, "+ Add cluster…"));
+  profileSel.value = activeProfile;
+  profileSel.hidden = !opProfiles.length; // before the first save the ⚙ dialog makes one
+}
+
+// switchProfile makes another cluster the active one and shows it.
+async function switchProfile(name: string) {
+  if (name === activeProfile) return;
+  try {
+    const c = await opApi.selectProfile(name);
+    applyConfig(c.active, c.profiles);
+  } catch (e) { toast(errText(e), "err"); renderProfiles(); return; }
+  profileShown();
+}
+
+// profileShown: the active profile changed; everything showing a cluster
+// follows (the list, the selected Device, the Topology).
+function profileShown() {
+  selectedClusterKey = store.get("cluster.selected");
+  clusterFilter.value = "";
+  topoTab.profileChanged();
+  loadCluster();
 }
 
 // pickFolder opens the system's folder dialog (on this computer) and returns
@@ -596,9 +658,10 @@ async function pickFolder(title: string, start?: string): Promise<string> {
   } catch (e) { toast(errText(e), "err"); return ""; }
 }
 
-// opOptions: per-request overrides of the saved cluster settings (none today).
-function opOptions(): OpOptions {
-  return {};
+// opOptions: what operator requests carry; the server applies the profile's
+// settings. A Device of another profile (still connected) names its own.
+function opOptions(profile = activeProfile): OpOptions {
+  return profile ? { profile } : {};
 }
 
 // clusterLoaded: the last load succeeded. A failed one is tried again when
@@ -635,26 +698,29 @@ async function loadCluster(): Promise<string> {
   clusterInfo.textContent = "Loading Devices…";
   clusterInfo.title = "";
   let err = "";
+  const profile = activeProfile;
   try {
-    const r = await opApi.devices(opOptions());
+    const r = await opApi.devices(opOptions(profile));
     if (seq !== clusterSeq) return ""; // a newer load is under way
     clusterLoaded = true;
     clusterContext = r.context;
     clusterInfo.textContent = `${r.context} · ${r.devices.length} Device${r.devices.length === 1 ? "" : "s"}`;
+    // every cluster's Devices are replaced by this one's
     const old = new Map(devices.filter((d) => d.k8s).map((d) => [d.key, d]));
     for (const k of old.keys()) devices.splice(devices.findIndex((d) => d.key === k), 1);
     for (const x of r.devices) {
-      const key = `k:${x.namespace}/${x.name}`;
+      const key = deviceKey(profile, x.namespace, x.name);
       const d = old.get(key) ?? { key, name: "", target: { address: "" }, state: "off" as const };
       Object.assign(d, {
         name: `${x.namespace}/${x.name}`, target: { address: x.address, jumps: clusterJumps() },
         description: `${x.provider}\nphase ${x.phase ?? "?"}`,
-        k8s: { namespace: x.namespace, name: x.name, labels: x.labels, ready: x.ready, paused: x.paused, provider: x.provider, tls: x.tls, address: x.address,
+        k8s: { profile, namespace: x.namespace, name: x.name, labels: x.labels, ready: x.ready, paused: x.paused, provider: x.provider, tls: x.tls, address: x.address,
           hostname: x.hostname, manufacturer: x.manufacturer, model: x.model, firmware: x.firmware },
       });
       devices.push(d);
     }
-    // keep connected cluster devices that disappeared from the list
+    // keep connected cluster devices that disappeared from the list, or
+    // belong to another cluster profile
     for (const [k, d] of old) if (d.session && !devices.some((x) => x.key === k)) devices.push(d);
   } catch (e) {
     if (seq !== clusterSeq) return "";
@@ -676,15 +742,33 @@ function clusterJumps() {
   return opSettings.direct ? undefined : opDefaults.jumps;
 }
 
-async function clusterSettings() {
+// clusterSettings edits the active cluster profile, or (adding) makes a new
+// one; each has its own kubeconfig, context and way to reach the devices.
+async function clusterSettings(adding = false) {
+  const editing = adding ? null : opProfiles.find((p) => p.name === activeProfile) ?? null;
+  // the profile to list contexts for: a new one gets the 'canopy ui' defaults
+  const forProfile = editing ? editing.name : ":new";
   let info: Awaited<ReturnType<typeof opApi.info>> | null = null;
-  try { info = await opApi.info(); } catch { /* shown below */ }
+  try { info = await opApi.info({ profile: forProfile }); } catch { /* shown below */ }
   const d = info?.defaults ?? {};
-  const st = info?.settings ?? opSettings;
+  const st: OpOptions = editing ?? (adding ? {} : opSettings);
+  const name = h("input", { value: editing?.name ?? "", placeholder: adding ? "a name, e.g. lab-2" : "default" });
   const kc = h("input", { value: st.kubeconfig ?? "", placeholder: d.kubeconfig || "~/.kube/config" });
-  const cx = h("select", {}, h("option", { value: "" }, `current (${info?.current ?? "?"})`),
-    ...(info?.contexts ?? []).map((c) => h("option", { value: c }, c)));
-  cx.value = st.context ?? "";
+  const cx = h("select", {}) as HTMLSelectElement;
+  const infoErr = h("p", { class: "err small" });
+  const fillContexts = (i: typeof info, want: string) => {
+    clear(cx);
+    cx.append(h("option", { value: "" }, `current (${i?.current ?? "?"})`), ...(i?.contexts ?? []).map((c) => h("option", { value: c }, c)));
+    if (want && !(i?.contexts ?? []).includes(want)) cx.append(h("option", { value: want }, want + " (not in the kubeconfig)"));
+    cx.value = want;
+    infoErr.textContent = i?.error ?? "";
+  };
+  fillContexts(info, st.context ?? "");
+  // another kubeconfig: its contexts
+  kc.addEventListener("change", async () => {
+    try { fillContexts(await opApi.info({ kubeconfig: kc.value.trim() || undefined, profile: forProfile }), cx.value); }
+    catch (e) { infoErr.textContent = errText(e); }
+  });
   const j = h("input", { value: (st.jumps ?? []).join(", "), placeholder: (d.jumps ?? []).join(", ") || "user@jump:22 (optional)" });
   const id = h("input", { value: (st.identityFiles ?? [])[0] ?? "", placeholder: (d.identityFiles ?? [])[0] || "key file (optional)" });
   const direct = h("input", { type: "checkbox", checked: !!st.direct });
@@ -694,23 +778,60 @@ async function clusterSettings() {
   };
   direct.addEventListener("change", syncDirect);
   syncDirect();
-  const r = await modal("Cluster settings", h("div", { class: "form" },
-    h("p", { class: "muted small" }, "Canopy reads network-operator's Devices from this cluster and connects to them as the operator does (address, credentials and CA from the Device's Secrets). Device addresses are often only reachable from the cluster network; give a jump host for that. Empty fields use the defaults Canopy was started with. Kept in Canopy's config folder (operator.json)."),
-    h("div", { class: "form-grid" }, field("Kubeconfig", kc), field("Context", cx), field(withHelp("SSH jump hosts to devices", "jump"), j), field("SSH key file", id)),
+  const nameErr = h("p", { class: "err small" });
+  const profileOf = (): OpProfile => ({
+    name: name.value.trim() || (adding ? "" : "default"),
+    kubeconfig: kc.value.trim() || undefined, context: cx.value || undefined,
+    jumps: direct.checked ? [] : j.value.split(",").map((s) => s.trim()).filter(Boolean),
+    identityFiles: direct.checked || !id.value.trim() ? [] : [id.value.trim()],
+    direct: direct.checked || undefined,
+  });
+  // the name must be usable and not another cluster's
+  const badName = (v: string) => {
+    const n = profileOf().name;
+    if (v === "delete") return "";
+    if (!n) return "Give the cluster a name.";
+    if (/[:/]/.test(n) || n.length > 64) return "A name has at most 64 characters, without \":\" or \"/\".";
+    const taken = opProfiles.some((p) => p.name === n && (v === "new" || p.name !== editing?.name));
+    return taken ? `There is already a cluster named ${n}.` : "";
+  };
+  const buttons: { label: string; primary?: boolean; value: string; danger?: boolean }[] = adding
+    ? [{ label: "Add cluster", primary: true, value: "new" }]
+    : [{ label: "Save and reload", primary: true, value: "ok" }, { label: "Save as a new cluster", value: "new" },
+      ...(editing ? [{ label: "Remove this cluster", value: "delete", danger: true }] : [])];
+  const r = await modal(adding ? "Add a cluster" : `Cluster settings${editing ? ": " + editing.name : ""}`, h("div", { class: "form" },
+    h("p", { class: "muted small" }, "Canopy reads network-operator's Devices from this cluster and connects to them as the operator does (address, credentials and CA from the Device's Secrets). Device addresses are often only reachable from the cluster network; give a jump host for that. Empty fields use the defaults Canopy was started with. Each cluster is kept by name in Canopy's config folder (operator.json); switch between them in the side panel."),
+    h("div", { class: "form-grid" }, field("Name", name), field("Kubeconfig", kc), field("Context", cx), field(withHelp("SSH jump hosts to devices", "jump"), j), field("SSH key file", id)),
     h("label", { class: "check" }, direct, " Connect to devices directly, without a jump host",
       d.jumps?.length ? h("span", { class: "muted small" }, ` (instead of ${d.jumps.join(", ")}, which Canopy was started with)`) : null),
-    info?.error ? h("p", { class: "err small" }, info.error) : null),
-    [{ label: "Save and reload", primary: true, value: "ok" }]);
-  if (r !== "ok") return;
-  try {
-    opSettings = await opApi.saveSettings({
-      kubeconfig: kc.value.trim() || undefined, context: cx.value || undefined,
-      jumps: direct.checked ? [] : j.value.split(",").map((s) => s.trim()).filter(Boolean),
-      identityFiles: direct.checked || !id.value.trim() ? [] : [id.value.trim()],
-      direct: direct.checked || undefined,
-    });
-  } catch (e) { toast(errText(e), "err"); return; }
-  loadCluster();
+    infoErr, nameErr),
+    buttons, { keepOpen: (v) => { nameErr.textContent = badName(v); return !!nameErr.textContent; } });
+  if (!r) return;
+  const prof = profileOf();
+  let profiles = [...opProfiles];
+  let active = prof.name;
+  if (r === "delete" && editing) {
+    const sure = await modal(`Remove ${editing.name}?`, h("p", {}, `Canopy forgets this cluster's settings and what this browser remembers about its view. The cluster itself and its kubeconfig aren't touched.`),
+      [{ label: "Remove", value: "yes", danger: true }]);
+    if (sure !== "yes") return;
+    profiles = profiles.filter((p) => p.name !== editing.name);
+    active = profiles[0]?.name ?? "";
+  } else if (r === "new" || !editing) {
+    profiles.push(prof);
+  } else {
+    profiles = profiles.map((p) => (p.name === editing.name ? prof : p));
+  }
+  let c;
+  try { c = await opApi.saveConfig({ active: active || undefined, profiles }); }
+  catch (e) { toast(errText(e), "err"); return; }
+  // what this browser keeps for the cluster follows a rename, and goes with a removal
+  if (editing && r === "ok" && prof.name !== editing.name) {
+    moveKeys(editing.name, prof.name);
+    for (const x of devices) if (x.k8s?.profile === editing.name) { x.k8s.profile = prof.name; x.key = deviceKey(prof.name, x.k8s.namespace, x.k8s.name); }
+  }
+  if (r === "delete" && editing) moveKeys(editing.name, null);
+  applyConfig(c.active, c.profiles);
+  profileShown();
 }
 
 async function selectDevice(d: Device) {
@@ -756,7 +877,7 @@ async function connectDevice(d: Device, show = true) {
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         const call = () => d.k8s
-          ? opApi.connect(opOptions(), d.k8s.namespace, d.k8s.name, { acceptHostKeys: t.acceptHostKeys, saveHostKeys: t.saveHostKeys, passphrases: t.passphrases })
+          ? opApi.connect(opOptions(d.k8s.profile), d.k8s.namespace, d.k8s.name, { acceptHostKeys: t.acceptHostKeys, saveHostKeys: t.saveHostKeys, passphrases: t.passphrases })
           : api.connect(t);
         const s = show ? await whileLoading(`Connecting to ${d.name}…`, call) : await call();
         d.session = s;
@@ -1789,13 +1910,14 @@ async function restoreSessions() {
   for (const s of ss) {
     if (S.sessions.some((x) => x.id === s.id)) continue;
     S.sessions.push(s);
-    const key = s.device ? `k:${s.device.namespace}/${s.device.name}` : s.preset ? "p:" + s.preset : "";
+    const profile = s.device?.profile ?? activeProfile; // a session from before profiles: the active one
+    const key = s.device ? deviceKey(profile, s.device.namespace, s.device.name) : s.preset ? "p:" + s.preset : "";
     let d = key ? devices.find((x) => x.key === key) : devices.find((x) => !x.session && x.key.startsWith("a:") && x.target.address === s.address);
     if (!d) {
       d = {
         key: key || `a:${++adhocSeq}`, name: s.device ? `${s.device.namespace}/${s.device.name}` : s.label,
         target: { address: s.address, jumps: s.jumps }, state: "off",
-        k8s: s.device ? { namespace: s.device.namespace, name: s.device.name, ready: "?", paused: false, provider: s.device.provider } : undefined,
+        k8s: s.device ? { profile, namespace: s.device.namespace, name: s.device.name, ready: "?", paused: false, provider: s.device.provider } : undefined,
       };
       devices.push(d);
     }

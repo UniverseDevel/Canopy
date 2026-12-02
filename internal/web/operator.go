@@ -22,7 +22,11 @@ type opReq struct {
 }
 
 func (s *Server) opts(o app.OperatorOptions) app.OperatorOptions {
-	st := readOpSettings()
+	st, name, ok := profileSettings(o.Profile)
+	o.Profile = name
+	if !ok {
+		o.ProfileErr = "there is no cluster named \"" + name + "\" (any more): choose another in NetOp"
+	}
 	if o.Kubeconfig == "" {
 		o.Kubeconfig = st.Kubeconfig
 	}
@@ -60,9 +64,14 @@ func (s *Server) opts(o app.OperatorOptions) app.OperatorOptions {
 }
 
 func (s *Server) opInfo(w http.ResponseWriter, r *http.Request) {
-	o := s.opts(app.OperatorOptions{Options: k8s.Options{Kubeconfig: r.URL.Query().Get("kubeconfig")}})
+	// the contexts of a kubeconfig typed in the settings, or of a profile's
+	// (one not saved yet gets the 'canopy ui' defaults)
+	q := r.URL.Query()
+	o := s.opts(app.OperatorOptions{Options: k8s.Options{Kubeconfig: q.Get("kubeconfig")}, Profile: q.Get("profile")})
 	ctxs, cur, err := k8s.Contexts(o.Options)
-	resp := map[string]any{"defaults": s.OpDefaults, "settings": readOpSettings(), "contexts": ctxs, "current": cur}
+	c := readOpConfig()
+	resp := map[string]any{"defaults": s.OpDefaults, "settings": readOpSettings(), "contexts": ctxs, "current": cur,
+		"active": c.Active, "profiles": c.Profiles}
 	if err != nil {
 		resp["error"] = err.Error()
 	}

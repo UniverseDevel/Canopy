@@ -276,7 +276,8 @@ button.danger { background: var(--err); border-color: var(--err); color: #fff; }
 .snapshots .field input { width: 100%; }
 
 /* Cluster (operator mode) */
-.cluster-head { margin: 4px 0 0; }
+.cluster-head { margin: 4px 0 0; gap: 6px; }
+.profile-sel { min-width: 0; max-width: 12rem; flex: 1 1 auto; font-size: 12px; padding: 1px 4px; }
 .cluster-info { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-panel .devices { flex: 1 1 0; }
 .device-panel .devices.cluster { flex: 1 1 0; }

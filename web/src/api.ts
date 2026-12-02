@@ -22,7 +22,7 @@ export interface Session {
   id: string; label: string; preset?: string; yangDirs?: string[]; paths?: string[]; models?: string;
   address: string; jumps?: string[]; hops?: string[];
   capabilities: Capabilities; encoding: string; connectMs: number;
-  device?: { namespace: string; name: string; provider: string };
+  device?: { namespace: string; name: string; provider: string; profile?: string };
 }
 
 export interface Preset {
@@ -204,7 +204,10 @@ export const snapApi = {
 // RepoInfo: the chosen network-operator checkout, recent ones, and the one in use.
 export interface RepoInfo { current?: string; recent: string[]; inUse?: string; error?: string }
 
-export interface OpOptions { kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; operatorRepo?: string; timeoutSec?: number; direct?: boolean }
+export interface OpOptions { kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; operatorRepo?: string; timeoutSec?: number; direct?: boolean; profile?: string }
+// A cluster: a named set of cluster settings (operator.json); one is active.
+export interface OpProfile { name: string; kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; direct?: boolean }
+export interface OpConfig { active?: string; profiles?: OpProfile[] }
 export interface Condition { type: string; status: string; reason?: string; message?: string }
 export interface K8sDevice { namespace: string; name: string; labels?: Record<string, string>; provider: string; address: string; phase?: string; paused: boolean; ready: string; conditions: Condition[]; tls: boolean; hostname?: string; manufacturer?: string; model?: string; firmware?: string }
 export interface K8sResource { kind: string; resource: string; version?: string; namespace: string; name: string; ready: string; paused: boolean; conditions: Condition[]; spec?: Record<string, unknown>; generation: number; observedGeneration: number }
@@ -291,8 +294,12 @@ export const opApi = {
     call<{ applied: string[] }>("POST", "/api/operator/apply", { options, namespace, device, yaml }),
   remove: (options: OpOptions, namespace: string, yaml: string) =>
     call<{ deleted: string[] }>("POST", "/api/operator/remove", { options, namespace, yaml }),
-  saveSettings: (s: OpOptions) => call<OpOptions>("PUT", "/api/operator/settings", s),
-  info: () => call<{ defaults: OpOptions; settings?: OpOptions; contexts?: string[]; current?: string; error?: string }>("GET", "/api/operator/info"),
+  saveConfig: (c: OpConfig) => call<OpConfig>("PUT", "/api/operator/settings", c),
+  selectProfile: (name: string) => call<OpConfig>("POST", "/api/operator/profile", { name }),
+  // the contexts listed are those of the kubeconfig given, else of the profile's
+  info: (q: { kubeconfig?: string; profile?: string } = {}) =>
+    call<{ defaults: OpOptions; settings?: OpOptions; contexts?: string[]; current?: string; error?: string; active?: string; profiles?: OpProfile[] }>(
+      "GET", "/api/operator/info?" + new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][])),
   devices: (options: OpOptions, namespace = "") => call<{ context: string; devices: K8sDevice[] }>("POST", "/api/operator/devices", { options, namespace }),
   connect: (options: OpOptions, namespace: string, name: string, target: Partial<Target>) =>
     call<Session>("POST", "/api/operator/connect", { options, namespace, name, target }),
