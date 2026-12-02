@@ -145,6 +145,8 @@ export function topologyTab(ctx: TopoContext) {
   ipChk.addEventListener("change", () => { store.set("ips", ipChk.checked ? "1" : "0"); draw(); });
   liveChk.addEventListener("change", () => { store.set("live", liveChk.checked ? "1" : "0"); schedule(); });
 
+  // the side panel can be hidden to give the drawing the whole width
+  const sideBtn = h("button", { class: "small", onclick: () => setSide(store.get("side", "1") !== "1") });
   const toolbar = h("div", { class: "row topo-toolbar" },
     h("button", { class: "small", title: "Trace a frame between two hosts or ports: every hop, where it is wrapped in VXLAN and unwrapped, every equal-cost path", onclick: () => openTraceBar() }, "Trace…"),
     h("label", { class: "small", title: "Physical: ports and cabling. Underlay: the routed fabric the VXLAN packets cross (OSPF, IS-IS, PIM, BGP for IP unicast). Overlay: what rides on it (EVPN sessions, VTEPs, VXLAN tunnels, the ports carrying each VNI)." }, "Layer ", layerSel),
@@ -161,7 +163,7 @@ export function topologyTab(ctx: TopoContext) {
     h("button", { class: "small", title: "Fit the drawing into the view", onclick: () => { fitted = false; fit(); } }, "Fit"),
     h("button", { class: "small", title: "Collapse every group into one box (click a group's name to expand it)", onclick: () => { store.set("collapsed", JSON.stringify(graph ? [...new Set(graph.devices.map((d) => label(d, groupKey.value.trim())).filter(Boolean))] : [])); fitted = false; draw(); } }, "Collapse all"),
     h("button", { class: "small", title: "Expand every group", onclick: () => { store.set("collapsed", "[]"); fitted = false; draw(); } }, "Expand all"),
-    h("span", { class: "grow" }), help("topology"));
+    h("span", { class: "grow" }), sideBtn, help("topology"));
   // the status sits over the drawing, so its text changing never moves the
   // layout (a wrapping toolbar would otherwise push the drawing up and down)
   status.classList.add("topo-status");
@@ -208,12 +210,22 @@ export function topologyTab(ctx: TopoContext) {
   const aside = h("aside", { class: "op-side topo-side" },
     h("div", { class: "op-side-head" },
       h("button", { class: "small", title: "Cluster overview", onclick: () => select({ t: "cluster" }) }, "Overview"),
-      h("span", { class: "grow" })),
+      h("span", { class: "grow" }),
+      h("button", { class: "small icon", title: "Hide this panel (Show panel in the toolbar brings it back)", onclick: () => setSide(false) }, "⟩")),
     side, changesBox);
 
   const el = h("div", { class: "topology op-split" },
     h("div", { class: "topo-main" }, toolbar, traceBar, h("div", { class: "topo-stage" }, canvas, empty, status), legend),
     aside);
+  function setSide(show: boolean) {
+    store.set("side", show ? "1" : "0");
+    el.classList.toggle("side-hidden", !show);
+    sideBtn.textContent = show ? "Hide panel" : "Show panel";
+    sideBtn.title = show ? "Hide the side panel to give the drawing the whole width" : "Show the side panel: the selection's details";
+    // the drawing changed width: fit it again (not on start, before a graph)
+    if (graph) { fitted = false; fit(); }
+  }
+  setSide(store.get("side", "1") === "1");
 
   // pan and zoom
   let drag: { x: number; y: number; vx: number; vy: number; moved: boolean } | null = null;

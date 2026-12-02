@@ -739,3 +739,5 @@ tr.muted td { color: var(--muted); }
 .topo-group-label.toggle { cursor: pointer; }
 .topo-group-label.toggle:hover { fill: var(--accent); }
 .topo-gnode .topo-box { stroke-dasharray: 6 3; stroke-width: 1.5; }
+.topology.op-split.side-hidden { grid-template-columns: minmax(0, 1fr); }
+.topology.side-hidden > .topo-side { display: none; }
