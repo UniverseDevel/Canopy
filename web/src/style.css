@@ -277,6 +277,14 @@ button.danger { background: var(--err); border-color: var(--err); color: #fff; }
 
 /* Cluster (operator mode) */
 .cluster-head { margin: 4px 0 0; gap: 6px; }
+/* .row and .small set display, which the hidden attribute alone doesn't beat */
+.probe-progress[hidden], .modal button[hidden] { display: none; }
+.probe-progress { gap: 10px; align-items: center; margin: 6px 0; }
+.probe-progress .small-spin { width: 16px; height: 16px; border-width: 2px; flex: none; }
+.probe-bar { height: 4px; margin-top: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.probe-bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.ctx-pick { max-height: 40vh; overflow: auto; border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; margin: 6px 0; }
+.ctx-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; font-size: 12px; }
 .profile-sel { min-width: 0; max-width: 12rem; flex: 1 1 auto; font-size: 12px; padding: 1px 4px; }
 .cluster-info { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-panel .devices { flex: 1 1 0; }

@@ -90,13 +90,17 @@ func loader(o Options) clientcmd.ClientConfig {
 
 // New connects to the cluster.
 func New(o Options) (*Client, error) {
+	return newClient(o, 15*time.Second)
+}
+
+func newClient(o Options, timeout time.Duration) (*Client, error) {
 	cc := loader(o)
 	rc, err := cc.ClientConfig()
 	if err != nil {
 		return nil, apperr.Wrap(apperr.ClassUsage, apperr.CodeUsage, fmt.Errorf("kubeconfig: %w", err)).
 			WithHint("pass --kubeconfig or set KUBECONFIG")
 	}
-	rc.Timeout = 15 * time.Second
+	rc.Timeout = timeout
 	// client-go's default (5 requests/s, bursts of 10) throttled listing the
 	// operator's ~40 kinds to seconds; the API server has its own limits.
 	rc.QPS, rc.Burst = 50, 100
@@ -222,6 +226,29 @@ func (c *Client) Devices(ctx context.Context, ns string) ([]Device, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Namespace+"/"+out[i].Name < out[j].Namespace+"/"+out[j].Name })
 	return out, nil
+}
+
+// HasDevices reports whether a context's cluster serves network-operator's
+// Devices, with one discovery request (to find the clusters worth adding
+// among a kubeconfig's many contexts). It reads nothing else.
+func HasDevices(o Options) (bool, error) {
+	c, err := newClient(o, 5*time.Second)
+	if err != nil {
+		return false, err
+	}
+	rs, err := c.disc.ServerResourcesForGroupVersion(deviceGVR.GroupVersion().String())
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, k8sErr(err)
+	}
+	for _, r := range rs.APIResources {
+		if r.Name == deviceGVR.Resource {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // noDevicesErr: the cluster doesn't serve network-operator's Devices (a

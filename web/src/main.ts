@@ -60,6 +60,7 @@ const profileSel = h("select", { class: "profile-sel", title: "Cluster: each has
 profileSel.addEventListener("change", () => {
   const v = profileSel.value;
   if (v === ":add") { profileSel.value = activeProfile; clusterSettings(true); return; }
+  if (v === ":bulk") { profileSel.value = activeProfile; addClusters(); return; }
   switchProfile(v);
 });
 profileSel.hidden = true;
@@ -102,7 +103,7 @@ const devSection = h("div", { class: "ws-section" },
 const clusterSection = h("div", { class: "ws-section" },
   h("div", { class: "row between cluster-head" }, h("div", { class: "muted small section-label" }, "Cluster", help("cluster")),
     profileSel,
-    h("div", { class: "row" }, h("button", { class: "small icon", title: "Reload Devices", onclick: () => loadCluster() }, "↻"),
+    h("div", { class: "row" }, h("button", { class: "small icon", title: "Reload Devices (and try a failed cluster login again)", onclick: async () => { try { await opApi.retryLogin(); } catch { /* the reload shows it */ } loadCluster(); } }, "↻"),
       h("button", { class: "small icon", title: "Cluster settings", onclick: () => clusterSettings() }, "⚙"))),
   clusterInfo, clusterTools, clusterList);
 // Full-height column on the far left, like vertical tabs.
@@ -625,7 +626,8 @@ async function loadOpSettings() {
 
 function renderProfiles() {
   clear(profileSel);
-  profileSel.append(...opProfiles.map((p) => h("option", { value: p.name }, p.name)), h("option", { value: ":add" }, "+ Add cluster…"));
+  profileSel.append(...opProfiles.map((p) => h("option", { value: p.name }, p.name)), h("option", { value: ":add" }, "+ Add cluster…"),
+    h("option", { value: ":bulk" }, "+ Add clusters from a kubeconfig…"));
   profileSel.value = activeProfile;
   profileSel.hidden = !opProfiles.length; // before the first save the ⚙ dialog makes one
 }
@@ -802,15 +804,16 @@ async function clusterSettings(adding = false) {
   // the name must be usable and not another cluster's
   const badName = (v: string) => {
     const n = profileOf().name;
-    if (v === "delete") return "";
+    if (v === "delete" || v === "bulk") return "";
     if (!n) return "Give the cluster a name.";
     if (/[:/]/.test(n) || n.length > 64) return "A name has at most 64 characters, without \":\" or \"/\".";
     const taken = opProfiles.some((p) => p.name === n && (v === "new" || p.name !== editing?.name));
     return taken ? `There is already a cluster named ${n}.` : "";
   };
   const buttons: { label: string; primary?: boolean; value: string; danger?: boolean }[] = adding
-    ? [{ label: "Add cluster", primary: true, value: "new" }]
+    ? [{ label: "Add cluster", primary: true, value: "new" }, { label: "Add several from a kubeconfig…", value: "bulk" }]
     : [{ label: "Save and reload", primary: true, value: "ok" }, { label: "Save as a new cluster", value: "new" },
+      { label: "Add several from a kubeconfig…", value: "bulk" },
       ...(editing ? [{ label: "Remove this cluster", value: "delete", danger: true }] : [])];
   const r = await modal(adding ? "Add a cluster" : `Cluster settings${editing ? ": " + editing.name : ""}`, h("div", { class: "form" },
     h("p", { class: "muted small" }, "Canopy reads network-operator's Devices from this cluster and connects to them as the operator does (address, credentials and CA from the Device's Secrets). Device addresses are often only reachable from the cluster network; give a jump host for that. Empty fields use the defaults Canopy was started with. Each cluster is kept by name in Canopy's config folder (operator.json); switch between them in the side panel."),
@@ -822,6 +825,7 @@ async function clusterSettings(adding = false) {
     infoErr, nameErr),
     buttons, { keepOpen: (v) => { nameErr.textContent = badName(v); return !!nameErr.textContent; } });
   if (!r) return;
+  if (r === "bulk") { addClusters(kc.value.trim()); return; }
   const prof = profileOf();
   let profiles = [...opProfiles];
   let active = prof.name;
@@ -847,6 +851,204 @@ async function clusterSettings(adding = false) {
   if (r === "delete" && editing) moveKeys(editing.name, null);
   applyConfig(c.active, c.profiles);
   profileShown();
+}
+
+// ---------- adding many clusters ----------
+
+// Which contexts of a kubeconfig serve network-operator's Devices, as last
+// checked (for a day): checking hundreds of clusters isn't something to repeat
+// every time the dialog opens. Failed checks aren't kept.
+const PROBE_TTL = 24 * 3600 * 1000;
+type Probe = { devices: boolean; error?: string; at: number };
+function probeCache(kubeconfig: string): Record<string, Probe> {
+  try {
+    const all = JSON.parse(localStorage.getItem("canopy.probe:" + kubeconfig) ?? "{}") as Record<string, Probe>;
+    for (const [k, v] of Object.entries(all)) if (Date.now() - v.at > PROBE_TTL || v.error) delete all[k];
+    return all;
+  } catch { return {}; }
+}
+function saveProbeCache(kubeconfig: string, c: Record<string, Probe>) {
+  const keep = Object.fromEntries(Object.entries(c).filter(([, v]) => !v.error));
+  try { localStorage.setItem("canopy.probe:" + kubeconfig, JSON.stringify(keep)); } catch { /* unavailable */ }
+}
+
+// addClusters adds one cluster per ticked context of a kubeconfig, with shared
+// settings. "Only clusters with network-operator" checks each context with one
+// read-only discovery request and hides the others.
+async function addClusters(kubeconfig = "") {
+  const AUTO = 100; // checked without asking when the filter leaves at most this many
+  const CHUNK = 48;
+  const kc = h("input", { value: kubeconfig, placeholder: opDefaults.kubeconfig || "~/.kube/config" }) as HTMLInputElement;
+  const filter = h("input", { type: "search", placeholder: "Filter contexts, e.g. nw-", spellcheck: "false" }) as HTMLInputElement;
+  const onlyOp = h("input", { type: "checkbox", checked: true }) as HTMLInputElement;
+  const list = h("div", { class: "ctx-pick" });
+  const status = h("div", { class: "muted small" });
+  // while checking: a spinner, a bar and Stop
+  const bar = h("div", { class: "probe-bar" }, h("i", {}));
+  const progText = h("span", { class: "small" });
+  const stopBtn = h("button", { class: "small" }, "Stop");
+  const progress = h("div", { class: "row probe-progress", hidden: true }, h("span", { class: "spinner small-spin" }), h("div", { class: "grow" }, progText, bar), stopBtn);
+  const checkBtn = h("button", { class: "small" }, "Check");
+  const allBtn = h("button", { class: "small", title: "Tick every context shown" }, "Tick all shown");
+  const j = h("input", { placeholder: (opDefaults.jumps ?? []).join(", ") || "user@jump:22 (optional)" }) as HTMLInputElement;
+  const id = h("input", { placeholder: (opDefaults.identityFiles ?? [])[0] || "key file (optional)" }) as HTMLInputElement;
+  const direct = h("input", { type: "checkbox" }) as HTMLInputElement;
+  const readOnly = h("input", { type: "checkbox", checked: true }) as HTMLInputElement;
+  const err = h("p", { class: "err small" });
+  direct.addEventListener("change", () => { j.disabled = id.disabled = direct.checked; });
+
+  let contexts: string[] = [];
+  let probes: Record<string, Probe> = {};
+  const picked = new Set<string>();
+  let checking = false, closed = false, seq = 0;
+  const kcKey = () => kc.value.trim();
+  // a context already set up with this kubeconfig, or its name taken
+  const nameFor = (c: string) => c.replace(/[:/]/g, "-").slice(0, 64);
+  const added = (c: string) => opProfiles.some((p) => p.name === nameFor(c) || ((p.kubeconfig ?? "") === kcKey() && p.context === c));
+  const matching = () => { const q = filter.value.trim().toLowerCase(); return contexts.filter((c) => !q || c.toLowerCase().includes(q)); };
+  const unchecked = () => matching().filter((c) => !probes[c]);
+
+  function render() {
+    clear(list);
+    const m = matching();
+    const shown = onlyOp.checked ? m.filter((c) => probes[c]?.devices) : m;
+    for (const c of shown) {
+      const p = probes[c];
+      const box = h("input", { type: "checkbox", checked: picked.has(c), disabled: added(c) }) as HTMLInputElement;
+      box.addEventListener("change", () => { if (box.checked) picked.add(c); else picked.delete(c); render(); });
+      list.append(h("label", { class: "check ctx-row" }, box, h("span", { class: "grow" }, c),
+        added(c) ? h("span", { class: "tag" }, "added") : null,
+        p ? h("span", { class: "tag" + (p.devices ? " tag-ok" : ""), title: p.error ?? "" }, p.error ? "couldn't check" : p.devices ? "network-operator" : "no Devices") : null));
+    }
+    if (!shown.length) {
+      list.append(h("p", { class: "muted small pad" }, !contexts.length ? "No contexts in this kubeconfig."
+        : checking ? "Checking… clusters with network-operator appear here as they are found."
+        : onlyOp.checked && unchecked().length ? "None found yet: check the contexts (button above), or narrow the filter."
+        : onlyOp.checked ? "None of these contexts has network-operator." : "No context matches."));
+    }
+    const left = unchecked().length;
+    checkBtn.textContent = `Check ${left} context${left === 1 ? "" : "s"}`;
+    checkBtn.hidden = !left || checking;
+    if (checking) return; // the progress stays in the status line
+    const failed = m.filter((c) => probes[c]?.error);
+    status.textContent = [
+      `${m.length} of ${contexts.length} contexts match`,
+      m.some((c) => probes[c]) ? `${m.filter((c) => probes[c]?.devices).length} with network-operator` : "",
+      left ? `${left} not checked yet` : "",
+      failed.length ? `${failed.length} couldn't be checked: ${probes[failed[0]].error}` : "",
+      picked.size ? `${picked.size} ticked` : "",
+    ].filter(Boolean).join(" · ");
+  }
+
+  // check asks the server about the unchecked matching contexts, in chunks
+  async function check() {
+    const todo = unchecked();
+    if (!todo.length || checking) return;
+    checking = true;
+    const my = ++seq;
+    const kcv = kcKey(), into = probes; // a newer kubeconfig's list gets nothing from this run
+    let done = 0, found = 0, failed = 0;
+    let started = Date.now();
+    const show = () => {
+      const left = done && done < todo.length ? Math.round(((Date.now() - started) / done) * (todo.length - done) / 1000) : 0;
+      progText.textContent = `Checked ${done} of ${todo.length} · ${found} with network-operator` +
+        (failed ? ` · ${failed} couldn't be checked` : "") + (left ? ` · about ${left < 90 ? left + " s" : Math.round(left / 60) + " min"} left` : "");
+      (bar.firstChild as HTMLElement).style.width = `${(done / todo.length) * 100}%`;
+    };
+    progress.hidden = false;
+    status.textContent = "";
+    render();
+    try {
+      // sign in first, each distinct login once and all at the same time: a
+      // login waiting for a browser then costs its time limit once, not once
+      // per chunk of contexts
+      progText.textContent = `Signing in (each login the ${todo.length} contexts use, at once)…`;
+      const l = await opApi.probeLogins(kcv || undefined, todo);
+      if (my !== seq) return;
+      started = Date.now(); // the estimate covers the checks, not the sign-in
+      progText.textContent = "";
+      show();
+      if (l.failed) status.textContent = `${l.failed} of ${l.logins} logins need a browser sign-in; their contexts can't be checked`;
+      for (let i = 0; i < todo.length && !closed && my === seq; i += CHUNK) {
+        const rs = await opApi.probe(kcv || undefined, todo.slice(i, i + CHUNK));
+        for (const r of rs) {
+          into[r.context] = { devices: r.devices, error: r.error, at: Date.now() };
+          done++;
+          if (r.devices) found++;
+          if (r.error) failed++;
+        }
+        saveProbeCache(kcv, into);
+        if (my !== seq) return;
+        show();
+        render();
+      }
+    } catch (e) { err.textContent = errText(e); }
+    finally { if (my === seq) { checking = false; progress.hidden = true; render(); } }
+  }
+  stopBtn.addEventListener("click", () => { seq++; checking = false; progress.hidden = true; render(); });
+  const autoCheck = () => { if (onlyOp.checked && unchecked().length && unchecked().length <= AUTO) check(); };
+
+  let loadSeq = 0;
+  async function loadContexts() {
+    const my = ++loadSeq;
+    seq++; checking = false;
+    err.textContent = "";
+    let got: string[] = [];
+    try {
+      const i = await opApi.info({ kubeconfig: kcKey() || undefined, profile: ":new" });
+      got = i.contexts ?? [];
+      if (i.error) err.textContent = i.error;
+    } catch (e) { err.textContent = errText(e); }
+    if (my !== loadSeq) return; // another kubeconfig was typed meanwhile
+    seq++; checking = false; // a check started meanwhile was for the one before
+    contexts = got;
+    probes = probeCache(kcKey());
+    picked.clear();
+    render();
+    autoCheck();
+  }
+  let ft = 0;
+  filter.addEventListener("input", () => { render(); clearTimeout(ft); ft = window.setTimeout(autoCheck, 400); });
+  onlyOp.addEventListener("change", () => { render(); autoCheck(); });
+  kc.addEventListener("change", loadContexts);
+  checkBtn.addEventListener("click", check);
+  allBtn.addEventListener("click", () => {
+    for (const c of matching()) if (!added(c) && (!onlyOp.checked || probes[c]?.devices)) picked.add(c);
+    render();
+  });
+
+  const body = h("div", { class: "form" },
+    h("p", { class: "muted small" }, "One cluster per context you tick, named after the context, all with the settings below. \"Only clusters with network-operator\" checks each context with one read-only request (does the cluster serve network-operator's Devices?) and hides the rest; results are remembered for a day. When the filter leaves 100 contexts or fewer they are checked by themselves."),
+    h("div", { class: "form-grid" }, field("Kubeconfig", kc), field("Filter", filter)),
+    h("div", { class: "row" }, h("label", { class: "check" }, onlyOp, " Only clusters with network-operator"), h("span", { class: "grow" }), checkBtn, allBtn),
+    progress, list, status,
+    h("div", { class: "form-grid" }, field(withHelp("SSH jump hosts to devices", "jump"), j), field("SSH key file", id)),
+    h("label", { class: "check" }, direct, " Connect to devices directly, without a jump host"),
+    h("label", { class: "check" }, readOnly, " Read-only: Canopy changes nothing on these clusters or their devices"),
+    err);
+  loadContexts();
+  const r = await modal("Add clusters from a kubeconfig", body, [{ label: "Add the ticked clusters", primary: true, value: "add" }],
+    { wide: true, keepOpen: (v) => { if (v === "add" && !picked.size) { err.textContent = "Tick at least one context."; return true; } return false; } });
+  closed = true;
+  if (r !== "add") return;
+  const shared = {
+    kubeconfig: kcKey() || undefined,
+    jumps: direct.checked ? [] : j.value.split(",").map((s) => s.trim()).filter(Boolean),
+    identityFiles: direct.checked || !id.value.trim() ? [] : [id.value.trim()],
+    direct: direct.checked || undefined, readOnly: readOnly.checked || undefined,
+  };
+  const fresh: OpProfile[] = [];
+  for (const c of [...picked].sort()) {
+    const name = nameFor(c);
+    if (!added(c) && !fresh.some((p) => p.name === name)) fresh.push({ name, context: c, ...shared });
+  }
+  if (!fresh.length) return;
+  let c;
+  try { c = await opApi.saveConfig({ active: activeProfile || fresh[0].name, profiles: [...opProfiles, ...fresh] }); }
+  catch (e) { toast(errText(e), "err"); return; }
+  const changed = applyConfig(c.active, c.profiles);
+  toast(`Added ${fresh.length} cluster${fresh.length === 1 ? "" : "s"}; pick one in the list above the Devices`);
+  if (changed) profileShown();
 }
 
 async function selectDevice(d: Device) {

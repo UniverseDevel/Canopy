@@ -34,8 +34,16 @@ import (
 var loginTimeout = 20 * time.Second
 
 // loginRetry: after a failed login, requests fail at once for this long
-// instead of each starting the plugin (and maybe a browser flow) again.
-var loginRetry = 30 * time.Second
+// instead of each starting the plugin (and maybe a browser flow) again; long
+// enough for a check of hundreds of contexts to meet each failing login once.
+// Reloading in the UI forgets failures at once (ForgetLoginFailures).
+var loginRetry = 2 * time.Minute
+
+// ForgetLoginFailures lets the next request try every login again (the user
+// signed in from a terminal and reloads).
+func ForgetLoginFailures() {
+	recentFails.Range(func(k, _ any) bool { recentFails.Delete(k); return true })
+}
 
 // LoginError is a failed exec-plugin login.
 type LoginError struct {
@@ -109,6 +117,96 @@ type execCredential struct {
 	} `json:"status"`
 }
 
+// A login in progress, which others needing the same login wait for: clients
+// for many contexts made at once (checking which of a kubeconfig's contexts
+// run network-operator) would otherwise each start the same plugin, and each
+// wait the whole time limit for a browser sign-in that never comes.
+type loginCall struct {
+	done chan struct{}
+	cred *execCredential
+	err  error
+}
+
+var inflight sync.Map // login key -> *loginCall
+
+// login runs the plugin for key once, however many ask at the same time, and
+// remembers a failure for loginRetry.
+func login(key string, a *execAuth) (*execCredential, error) {
+	c := &loginCall{done: make(chan struct{})}
+	if v, busy := inflight.LoadOrStore(key, c); busy {
+		c = v.(*loginCall)
+		<-c.done
+		return c.cred, c.err
+	}
+	c.cred, c.err = a.run()
+	if c.err != nil {
+		recentFails.Store(key, failure{c.err, time.Now()})
+	} else {
+		recentFails.Delete(key)
+	}
+	inflight.Delete(key)
+	close(c.done)
+	return c.cred, c.err
+}
+
+// loginKey identifies a login: the same plugin command is the same login,
+// whichever context uses it, unless it gets the cluster's details.
+func loginKey(rc *rest.Config, kubeconfig string) string {
+	parts := []string{kubeconfig, rc.ExecProvider.Command}
+	if rc.ExecProvider.ProvideClusterInfo {
+		parts = append(parts, rc.Host)
+	}
+	for _, e := range rc.ExecProvider.Env {
+		parts = append(parts, e.Name+"="+e.Value)
+	}
+	return strings.Join(append(parts, rc.ExecProvider.Args...), "|")
+}
+
+// TryLogins runs, at the same time, each distinct login the given contexts
+// use (a kubeconfig's hundreds of contexts share a few), so that checking the
+// contexts afterwards doesn't meet a login that waits for a browser one
+// chunk at a time. It returns how many logins there were and how many failed;
+// failures are remembered as for any request.
+func TryLogins(kubeconfig string, contexts []string) (logins, failed int) {
+	first := map[string]string{} // login key -> a context using it
+	cfgs := map[string]*rest.Config{}
+	for _, c := range contexts {
+		rc, err := loader(Options{Kubeconfig: kubeconfig, Context: c}).ClientConfig()
+		if err != nil || rc.ExecProvider == nil {
+			continue
+		}
+		k := loginKey(rc, kubeconfig)
+		if _, ok := first[k]; !ok {
+			first[k], cfgs[k] = c, rc
+		}
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for k, c := range first {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := useExecAuth(cfgs[k], c, kubeconfig); err != nil {
+				mu.Lock()
+				failed++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return len(first), failed
+}
+
+// forContext names the context in a login error shared by several.
+func forContext(err error, context string) error {
+	if le, ok := err.(*LoginError); ok && le.Context != context {
+		c := *le
+		c.Context = context
+		return &c
+	}
+	return err
+}
+
 // useExecAuth takes over rc's exec plugin when it gives tokens: rc then sends
 // the token itself. A plugin giving client certificates stays with client-go
 // (after one timed login, so an expired one fails clearly here).
@@ -118,10 +216,13 @@ func useExecAuth(rc *rest.Config, context, kubeconfig string) error {
 	}
 	a := &execAuth{cfg: rc.ExecProvider, context: context, kubeconfig: kubeconfig}
 	// a client is made again for every request while the cluster fails:
-	// a login that just failed isn't tried again at once
-	key := strings.Join(append([]string{context, kubeconfig, rc.ExecProvider.Command}, rc.ExecProvider.Args...), "|")
+	// a login that just failed isn't tried again at once. The same plugin
+	// command is the same login, whichever context uses it (hundreds of
+	// contexts of one kubeconfig share one), unless it gets the cluster's
+	// details.
+	key := loginKey(rc, kubeconfig)
 	if f, ok := recentFails.Load(key); ok && time.Since(f.(failure).at) < loginRetry {
-		return f.(failure).err
+		return forContext(f.(failure).err, context)
 	}
 	spec := map[string]any{"interactive": false}
 	if rc.ExecProvider.ProvideClusterInfo {
@@ -135,12 +236,10 @@ func useExecAuth(rc *rest.Config, context, kubeconfig string) error {
 		spec["cluster"] = cl
 	}
 	a.info, _ = json.Marshal(map[string]any{"apiVersion": rc.ExecProvider.APIVersion, "kind": "ExecCredential", "spec": spec})
-	cred, err := a.run()
+	cred, err := login(key, a)
 	if err != nil {
-		recentFails.Store(key, failure{err, time.Now()})
-		return err
+		return forContext(err, context)
 	}
-	recentFails.Delete(key)
 	if cred.Status.Token == "" {
 		return nil // certificates: client-go goes on with the plugin
 	}

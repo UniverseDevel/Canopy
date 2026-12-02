@@ -93,6 +93,87 @@ func TestExecAuthWaitingForABrowserTimesOut(t *testing.T) {
 	}
 }
 
+func TestExecAuthLoginIsSharedAndForgotten(t *testing.T) {
+	ForgetLoginFailures()
+	old := loginTimeout
+	loginTimeout = time.Second
+	defer func() { loginTimeout = old }()
+	// many contexts of one kubeconfig at once: one plugin run, one wait
+	start := time.Now()
+	errs := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		go func() {
+			errs <- useExecAuth(&rest.Config{ExecProvider: plugin("browser")}, fmt.Sprintf("c%d", i), "/k")
+		}()
+	}
+	names := map[string]bool{}
+	for i := 0; i < 6; i++ {
+		var le *LoginError
+		if err := <-errs; !errors.As(err, &le) || !le.TimedOut {
+			t.Fatalf("err = %v", err)
+		} else {
+			names[le.Context] = true
+		}
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("took %s", d)
+	}
+	if len(names) != 6 {
+		t.Fatalf("each error names its own context: %v", names)
+	}
+	// after a reload the login is tried again (and waits again)
+	ForgetLoginFailures()
+	start = time.Now()
+	useExecAuth(&rest.Config{ExecProvider: plugin("browser")}, "c0", "/k")
+	if time.Since(start) < 900*time.Millisecond {
+		t.Fatal("a forgotten failure was still used")
+	}
+}
+
+func TestTryLoginsRunsEachLoginOnce(t *testing.T) {
+	ForgetLoginFailures()
+	old := loginTimeout
+	loginTimeout = time.Second
+	defer func() { loginTimeout = old }()
+	dir := t.TempDir()
+	// two logins (a working one, one waiting for a browser) shared by four contexts
+	kc := dir + "/config"
+	cfg := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: "https://127.0.0.1:1"}
+users:
+- name: ok
+  user:
+    exec: {apiVersion: client.authentication.k8s.io/v1, command: %[1]q, env: [{name: CANOPY_TEST_PLUGIN, value: token}], interactiveMode: Never}
+- name: wait
+  user:
+    exec: {apiVersion: client.authentication.k8s.io/v1, command: %[1]q, env: [{name: CANOPY_TEST_PLUGIN, value: browser}], interactiveMode: Never}
+contexts:
+- {name: a1, context: {cluster: c, user: ok}}
+- {name: a2, context: {cluster: c, user: ok}}
+- {name: b1, context: {cluster: c, user: wait}}
+- {name: b2, context: {cluster: c, user: wait}}
+`, os.Args[0])
+	if err := os.WriteFile(kc, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	n, failed := TryLogins(kc, []string{"a1", "a2", "b1", "b2"})
+	if n != 2 || failed != 1 {
+		t.Fatalf("logins %d, failed %d", n, failed)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("took %s", d)
+	}
+	// the failed one is remembered: a context using it fails at once
+	start = time.Now()
+	if _, err := HasDevices(Options{Kubeconfig: kc, Context: "b2"}); err == nil || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("b2: %v after %s", err, time.Since(start))
+	}
+}
+
 func TestExecAuthFailureSaysWhy(t *testing.T) {
 	err := useExecAuth(&rest.Config{ExecProvider: plugin("fail")}, "qa-2", "")
 	var le *LoginError

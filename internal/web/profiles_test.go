@@ -3,12 +3,15 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/UniverseDevel/Canopy/internal/app"
+	"github.com/UniverseDevel/Canopy/internal/k8s"
 )
 
 func TestOldSettingsBecomeAProfile(t *testing.T) {
@@ -172,5 +175,52 @@ func TestReadOnlyClusterRefusesWrites(t *testing.T) {
 		if got.Error.Code != CodeReadOnly {
 			t.Errorf("%s: %d %s", c.url, w.Code, w.Body)
 		}
+	}
+}
+
+func TestProbeTellsWhichContextsHaveDevices(t *testing.T) {
+	t.Setenv("CANOPY_CONFIG_DIR", t.TempDir())
+	old := hasDevices
+	defer func() { hasDevices = old }()
+	var mu sync.Mutex
+	seen := map[string]string{}
+	hasDevices = func(o k8s.Options) (bool, error) {
+		mu.Lock()
+		seen[o.Context] = o.Kubeconfig
+		mu.Unlock()
+		switch o.Context {
+		case "shoot":
+			return true, nil
+		case "down":
+			return false, errors.New("unreachable")
+		}
+		return false, nil
+	}
+	s := &Server{token: testToken, audit: newAudit(), OpDefaults: app.OperatorOptions{Options: k8s.Options{Kubeconfig: "/start.yaml"}}}
+	h := s.routes()
+	post := func(body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		r := httptest.NewRequest("POST", "/api/operator/probe", bytes.NewReader(b))
+		r.Host = "127.0.0.1:8765"
+		r.Header.Set("X-Canopy-Token", testToken)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	w := post(map[string]any{"contexts": []string{"seed", "shoot", "down"}})
+	var got []probeResult
+	if json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got) != 3 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got[0].Devices || !got[1].Devices || got[1].Context != "shoot" || got[2].Error == "" {
+		t.Fatalf("results = %+v", got)
+	}
+	// no kubeconfig given: the one Canopy was started with
+	if seen["shoot"] != "/start.yaml" {
+		t.Fatalf("kubeconfig = %q", seen["shoot"])
+	}
+	many := make([]string, maxProbe+1)
+	if w := post(map[string]any{"contexts": many}); w.Code == 200 {
+		t.Fatal("too many contexts accepted")
 	}
 }

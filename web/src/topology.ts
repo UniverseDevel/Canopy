@@ -5,6 +5,7 @@
 // status, Interface status and labels); no device is contacted.
 
 import { SCOPED_TOPO, scoped } from "./profile";
+import { fileName, picture, png, save } from "./svgexport";
 import { api, ApiError, EditResult, ObjRef, opApi, TraceEnd, TraceResult, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
 import { append, clear, h, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
@@ -168,7 +169,23 @@ export function topologyTab(ctx: TopoContext) {
     h("button", { class: "small", title: "Fit the drawing into the view", onclick: () => { fitted = false; fit(); } }, "Fit"),
     h("button", { class: "small", title: "Collapse every group into one box (click a group's name to expand it)", onclick: () => { store.set("collapsed", JSON.stringify(graph ? [...new Set(graph.devices.map((d) => label(d, groupKey.value.trim())).filter(Boolean))] : [])); fitted = false; draw(); } }, "Collapse all"),
     h("button", { class: "small", title: "Expand every group", onclick: () => { store.set("collapsed", "[]"); fitted = false; draw(); } }, "Expand all"),
-    h("span", { class: "grow" }), sideBtn, help("topology"));
+    h("span", { class: "grow" }),
+    h("button", { class: "small", title: "Save the whole drawing as it is shown (layer, groups, selection) as an SVG file", onclick: () => exportAs("svg") }, "SVG"),
+    h("button", { class: "small", title: "Save the whole drawing as it is shown as a PNG image (twice the screen size)", onclick: () => exportAs("png") }, "PNG"),
+    sideBtn, help("topology"));
+
+  // exportAs saves the whole drawing, not just the part in view
+  async function exportAs(kind: "svg" | "png") {
+    if (!graph || canvas.hidden || !layer.childNodes.length) { toast("Nothing drawn yet", "err"); return; }
+    try {
+      const bg = getComputedStyle(canvas.parentElement ?? canvas).backgroundColor || "#ffffff"; // the drawing area's, in the current theme
+      const p = picture(svg, layer, bg);
+      const name = fileName("topology", context, nsSel.value, layer_(), layer_() === "overlay" && vniSel.value ? "vni" + vniSel.value : "",
+        new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")) + "." + kind;
+      save(kind === "svg" ? new Blob([p.svg], { type: "image/svg+xml" }) : await png(p), name);
+      toast(`Saved ${name}`);
+    } catch (e) { toast("Export: " + errText(e), "err"); }
+  }
   // the status sits over the drawing, so its text changing never moves the
   // layout (a wrapping toolbar would otherwise push the drawing up and down)
   status.classList.add("topo-status");

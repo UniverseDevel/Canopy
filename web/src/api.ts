@@ -296,6 +296,14 @@ export const opApi = {
     call<{ deleted: string[] }>("POST", "/api/operator/remove", { options, namespace, yaml }),
   saveConfig: (c: OpConfig) => call<OpConfig>("PUT", "/api/operator/settings", c),
   selectProfile: (name: string) => call<OpConfig>("POST", "/api/operator/profile", { name }),
+  // sign in once with each distinct login the contexts use, all at once
+  probeLogins: (kubeconfig: string | undefined, contexts: string[]) =>
+    call<{ logins: number; failed: number }>("POST", "/api/operator/probe/logins", { kubeconfig, contexts }),
+  // forget failed cluster logins: the next request tries again
+  retryLogin: () => call("POST", "/api/operator/login/retry", {}),
+  // which contexts serve network-operator's Devices (one discovery request each)
+  probe: (kubeconfig: string | undefined, contexts: string[]) =>
+    call<{ context: string; devices: boolean; error?: string }[]>("POST", "/api/operator/probe", { kubeconfig, contexts }),
   // the contexts listed are those of the kubeconfig given, else of the profile's
   info: (q: { kubeconfig?: string; profile?: string } = {}) =>
     call<{ defaults: OpOptions; settings?: OpOptions; contexts?: string[]; current?: string; error?: string; active?: string; profiles?: OpProfile[] }>(

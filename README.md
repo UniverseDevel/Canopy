@@ -87,7 +87,9 @@ In the UI:
   and switched in the side panel; they're kept in Canopy's config folder
   (`operator.json`), and the browser remembers each cluster's view (selected Device,
   Topology namespace, labels, layer) separately. A cluster can be marked **read-only**:
-  the server then refuses every change to it and its devices. Kubeconfigs that sign in
+  the server then refuses every change to it and its devices. **+ Add clusters from a
+  kubeconfig…** adds many at once: filter the contexts, let Canopy find the ones that
+  serve network-operator's Devices (one read-only discovery request each), tick them. Kubeconfigs that sign in
   through an exec plugin (kubelogin) work; an expired login fails after 20 seconds with
   the command to sign in again instead of hanging.
 - A **?** next to each part explains what it is, how to use it, and what it works
