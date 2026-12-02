@@ -173,7 +173,6 @@ export function topologyTab(ctx: TopoContext) {
   // picking the ends on the drawing instead: the button and what to click next
   const pickBtn = h("button", { class: "small toggle", title: "Pick where the frame starts and where it goes by clicking them on the drawing", onclick: () => { if (pick) stopPicking(); else startPicking(); } }, "⌖ Pick on the drawing");
   const pickHintEl = h("span", { class: "small topo-pickhint" });
-  const pickMenuEl = h("div", { class: "topo-pickmenu", hidden: true });
   const traceBar = h("div", { class: "row topo-tracebar", hidden: true },
     h("b", { class: "small" }, "Trace a frame"),
     h("label", { class: "small" }, "from ", traceFrom), h("label", { class: "small" }, "to ", traceTo),
@@ -183,7 +182,7 @@ export function topologyTab(ctx: TopoContext) {
   traceFrom.addEventListener("change", () => {
     fillTraceTo();
     // picking: the list chose where it starts
-    if (pick) { pick.from = endOf(traceFrom.value); showPick(); draw(); }
+    if (pick) { const f = endOf(traceFrom.value); pick.from = f ? [f] : undefined; showPick(); draw(); }
   });
   for (const [el, k] of [[groupKey, "groupKey"], [roleKey, "roleKey"], [bgwKey, "bgwKey"]] as const) {
     el.addEventListener("change", () => { store.set(k, el.value.trim()); fitted = false; draw(); if (k === "groupKey") ctx.groupingChanged?.(); });
@@ -280,7 +279,7 @@ export function topologyTab(ctx: TopoContext) {
     side, changesBox);
 
   const el = h("div", { class: "topology op-split" },
-    h("div", { class: "topo-main" }, toolbar, traceBar, h("div", { class: "topo-stage" }, canvas, empty, status, pickMenuEl), legend),
+    h("div", { class: "topo-main" }, toolbar, traceBar, h("div", { class: "topo-stage" }, canvas, empty, status), legend),
     aside);
   function setSide(show: boolean) {
     store.set("side", show ? "1" : "0");
@@ -325,12 +324,12 @@ export function topologyTab(ctx: TopoContext) {
     const k = t.closest("[data-pick]")?.getAttribute("data-pick") ?? "";
     if (k.startsWith("c:") || (!k && t.closest(".topo-gnode, .topo-group-label.toggle"))) return;
     e.stopPropagation();
-    if (k) pickAt(k, e);
+    if (k) pickAt(k);
     else if (!t.closest(".topo-dev, .topo-port, .topo-link, .topo-over > *")) stopPicking();
   }, true);
   window.addEventListener("keydown", (e: KeyboardEvent) => {
     if (e.key !== "Escape" || !pick || !el.isConnected || el.closest("[hidden]")) return;
-    if (!pickMenuEl.hidden) pickMenuEl.hidden = true; else stopPicking();
+    stopPicking();
   });
 
   function applyView() { layer.setAttribute("transform", `translate(${view.x},${view.y}) scale(${view.k})`); }
@@ -954,7 +953,9 @@ export function topologyTab(ctx: TopoContext) {
           }
         }
       }
-      // picking: the card stays bright around its pickable ports
+      // picking: the switch itself can be picked, and the card stays bright
+      // around its pickable ports
+      markPick(gEl, "d:" + d.id, p.x, p.y);
       if (pick && gEl.querySelector(".pickable, .picked")) gEl.classList.add("pick-in");
       layer.append(gEl);
     }
@@ -1768,24 +1769,33 @@ export function topologyTab(ctx: TopoContext) {
   }
 
   // ----- picking the ends on the drawing -----
-  // while picking: where the frame starts, once clicked
-  let pick: { from?: TraceEndOpt } | null = null;
-  // what can be clicked: "p:device|port" (a port carrying a VNI) or "h:ext:…"
-  // (the host behind one), with the ends each stands for; after the start,
-  // only the ends on its VNI
+  // while picking: where the frame starts, once clicked: every end the
+  // clicked host or port stands for (a trunk carries several VNIs, a host may
+  // hang off two ports); which VNI is settled with the destination
+  let pick: { from?: TraceEndOpt[]; key?: string } | null = null;
+  // what can be clicked: "d:device" (a switch: every port of it carrying a
+  // VNI), "p:device|port" (one such port) or "h:ext:…" (the host behind one),
+  // with the ends each stands for; after the start, only the ends sharing a
+  // VNI with it
   let pickables = new Map<string, TraceEndOpt[]>();
+  const pickKeys = (o: TraceEndOpt) => ["d:" + o.end.node, "p:" + o.end.node + "|" + o.end.port, ...(o.host ? ["h:" + o.host] : [])];
   function pickTargets(): Map<string, TraceEndOpt[]> {
     const m = new Map<string, TraceEndOpt[]>();
     if (!pick) return m;
-    const f = pick.from;
+    const vnis = new Set(pick.from?.map((o) => o.vni));
     for (const o of traceEndOpts()) {
-      if (f && (o.vni !== f.vni || o.key === f.key)) continue;
-      for (const k of ["p:" + o.end.node + "|" + o.end.port, ...(o.host ? ["h:" + o.host] : [])]) (m.get(k) ?? m.set(k, []).get(k)!).push(o);
+      if (pick.from && !vnis.has(o.vni)) continue;
+      for (const k of pickKeys(o)) (m.get(k) ?? m.set(k, []).get(k)!).push(o);
     }
     return m;
   }
-  // the clicked start: its port, and its host
-  const isStart = (k: string) => !!pick?.from && (k === "p:" + pick.from.end.node + "|" + pick.from.end.port || (!!pick.from.host && k === "h:" + pick.from.host));
+  // the clicked start (A)
+  const isStart = (k: string) => !!pick?.from && pick.key === k;
+  // what a clicked switch, port or host is called
+  const keyName = (k: string) => (k.startsWith("p:") ? k.slice(2).split("|").map((x, i) => (i ? x : nodeName(x))).join(" ") : nodeName(k.slice(2)));
+  const endText = (o: TraceEndOpt) => (o.host ? `${nodeName(o.host)} (${nodeName(o.end.node)} ${o.end.port})` : `${nodeName(o.end.node)} ${o.end.port}`);
+  const vniList = (os: TraceEndOpt[]) => [...new Set(os.map((o) => o.vni))].sort((a, b) => a - b).join(", ");
+  const sameEnd = (a: TraceEndOpt, b: TraceEndOpt) => a.end.node === b.end.node && a.end.port === b.end.port;
   // markPick makes a host or port clickable while picking (pulsing), or marks
   // it as the start (A); x, y: its corner, where the mark goes
   function markPick(gEl: SVGElement, k: string, x: number, y: number) {
@@ -1796,13 +1806,13 @@ export function topologyTab(ctx: TopoContext) {
     gEl.classList.add(start ? "picked" : "pickable");
     gEl.setAttribute("data-pick", k);
     const t = gEl.querySelector("title");
-    if (t) t.textContent = start ? `${pick.from!.label}\nWhere the frame starts: click to pick another start`
-      : `${os!.map((o) => o.label).join("\n")}\nClick: ${pick.from ? "the frame goes here" : "the frame starts here"}`;
+    if (t) t.textContent = start ? `${keyName(k)} (VNI ${vniList(pick.from!)})\nWhere the frame starts (A); click it again to trace between its own ports`
+      : `${keyName(k)} (VNI ${vniList(os!)})\nClick: ${pick.from ? "the frame goes here, and it traces" : "the frame starts here"}`;
     if (start) gEl.append(s("g", { class: "pick-badge" }, s("circle", { cx: x, cy: y, r: 8 }), s("text", { x, y: y + 3.5, "text-anchor": "middle" }, "A")));
   }
-  function startPicking(from?: TraceEndOpt) {
-    pick = { from };
-    if (from) { traceFrom.value = from.key; fillTraceTo(); }
+  function startPicking(from?: TraceEndOpt[], key?: string) {
+    pick = { from: from?.length ? from : undefined, key: from?.length ? key ?? pickKeys(from[0])[1] : undefined };
+    if (from?.length) { traceFrom.value = from[0].key; fillTraceTo(); }
     showPick();
     draw();
   }
@@ -1812,42 +1822,35 @@ export function topologyTab(ctx: TopoContext) {
     draw();
   }
   // the hint in the trace bar, and the pick button's state
-  function showPick() {
-    pickMenuEl.hidden = true;
+  function showPick(note = "") {
     pickBtn.classList.toggle("on", !!pick);
-    if (!pick) { pickHintEl.textContent = ""; return; }
+    if (!pick) { pickHintEl.textContent = note; return; }
     const f = pick.from;
-    pickHintEl.textContent = !f ? "Click where the frame starts: a pulsing host or port (Esc to stop)"
-      : pickables.size || pickTargets().size ? `From ${f.label}: click where it goes`
-      : `From ${f.label}: no other port carries VNI ${f.vni}`;
+    pickHintEl.textContent = note || (!f ? "Click where the frame starts: a pulsing switch, host or port (Esc to stop)"
+      : `From ${keyName(pick.key!)}: click where it goes, and it traces (Esc to stop)`);
   }
-  function pickAt(k: string, ev: MouseEvent) {
+  // pickAt: the first click takes the start, the second the destination
+  // (which may be the same node: between its own ports) and traces
+  function pickAt(k: string) {
     if (!pick) return;
-    if (isStart(k)) { pick.from = undefined; showPick(); draw(); return; }
-    const os = pickables.get(k) ?? [];
-    if (os.length === 1) pickEnd(os[0]);
-    else if (os.length > 1) pickMenu(os, ev);
-  }
-  // pickEnd takes the start, or the destination and traces
-  function pickEnd(o: TraceEndOpt) {
-    if (!pick) return;
-    if (!pick.from) { startPicking(o); return; }
-    const f = pick.from;
+    if (!pick.from) { const os = pickables.get(k) ?? []; if (os.length) startPicking(os, k); return; }
+    const os = isStart(k) ? pick.from : pickables.get(k) ?? [];
+    // the VNI: the one shown in the toolbar when both carry it, else the
+    // lowest they share (the lists in the bar offer the others); between two
+    // switches, two different hosts before one host's two links
+    const shown = graph?.segments.find((sg) => sg.id === vniSel.value)?.vni;
+    const oneHost = (p: { f: TraceEndOpt; o: TraceEndOpt }) => (!!p.f.host && p.f.host === p.o.host ? 1 : 0);
+    const pairs = pick.from.flatMap((f) => os.filter((o) => o.vni === f.vni && !sameEnd(o, f)).map((o) => ({ f, o })))
+      .sort((a, b) => (a.f.vni === shown ? -1 : 0) - (b.f.vni === shown ? -1 : 0) || a.f.vni - b.f.vni || oneHost(a) - oneHost(b));
+    const best = pairs[0];
+    if (!best) { showPick(`${keyName(pick.key!)} has no other port on the same VNI: click another switch, host or port (Esc to stop)`); return; }
+    const shared = [...new Set(pairs.map((p) => p.f.vni))];
+    traceFrom.value = best.f.key;
     fillTraceTo();
-    traceTo.value = o.key;
+    traceTo.value = best.o.key;
     pick = null;
-    showPick();
-    runTrace(f.vni, f.end, o.end);
-  }
-  // a host on several ports or VNIs: which one, in a menu where it was clicked
-  function pickMenu(os: TraceEndOpt[], ev: MouseEvent) {
-    const stage = pickMenuEl.parentElement!.getBoundingClientRect();
-    clear(pickMenuEl);
-    pickMenuEl.append(h("div", { class: "muted small" }, pick?.from ? "The frame goes to:" : "The frame starts at:"),
-      ...os.map((o) => h("button", { class: "small", onclick: () => { pickMenuEl.hidden = true; pickEnd(o); } }, o.label)));
-    pickMenuEl.style.left = `${Math.min(ev.clientX - stage.left + 8, stage.width - 260)}px`;
-    pickMenuEl.style.top = `${ev.clientY - stage.top + 8}px`;
-    pickMenuEl.hidden = false;
+    showPick(`Traced ${endText(best.f)} → ${endText(best.o)} on VNI ${best.f.vni}` + (shared.length > 1 ? `; both also carry ${shared.filter((v) => v !== best.f.vni).join(", ")} (choose in the lists)` : ""));
+    runTrace(best.f.vni, best.f.end, best.o.end);
   }
   const endOf = (key: string) => traceEndOpts().find((o) => o.key === key);
   function fillTraceTo() {
@@ -1862,8 +1865,8 @@ export function topologyTab(ctx: TopoContext) {
     if (!opts.length) { toast("No port carries a VNI's VLAN: there is nothing to trace (the overlay needs VLANs mapped to VNIs and host ports carrying them)", "err"); return; }
     clear(traceFrom);
     for (const o of opts) traceFrom.append(h("option", { value: o.key }, o.label));
-    const start = from ? opts.find((o) => o.end.node === from.node && o.end.port === from.port) : undefined;
-    if (start) traceFrom.value = start.key;
+    const start = from ? opts.filter((o) => o.end.node === from.node && o.end.port === from.port) : [];
+    if (start.length) traceFrom.value = start[0].key;
     fillTraceTo();
     traceBar.hidden = false;
     // and on the drawing: what can be picked pulses (from a port: where it goes)

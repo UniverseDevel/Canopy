@@ -771,9 +771,6 @@ tr.muted td { color: var(--muted); }
 .pick-badge circle { fill: #e0a400; stroke: var(--panel); stroke-width: 1.5; }
 .pick-badge text { fill: #fff; font: 700 10px var(--mono); }
 .topo-pickhint { color: var(--muted); }
-.topo-pickmenu { position: absolute; z-index: 5; display: flex; flex-direction: column; gap: 4px; max-width: 250px; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, .2); }
-.topo-pickmenu button { text-align: left; }
-.topo-pickmenu[hidden] { display: none; }
 
 /* trace path colours, one per equal-cost path */
 .trace-path.tc0 { stroke: #e0a400; } .trace-dot.tc0 { fill: #e0a400; } .swatch.tc0 { background: #e0a400; }
