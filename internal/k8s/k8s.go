@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 // Group is network-operator's API group.
@@ -85,7 +86,52 @@ func loader(o Options) clientcmd.ClientConfig {
 			rules.ExplicitPath = filepath.Join(home, ".kube", "config")
 		}
 	}
-	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: o.Context})
+	over := &clientcmd.ConfigOverrides{CurrentContext: o.Context}
+	if rules.ExplicitPath != "" {
+		if cfg, err := parsedKubeconfig(rules.ExplicitPath); err == nil {
+			return clientcmd.NewNonInteractiveClientConfig(*cfg, o.Context, over, nil)
+		}
+		// unreadable: client-go's loading says why
+	}
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, over)
+}
+
+// A kubeconfig can be large (one with hundreds of contexts is a megabyte or
+// more) and is read for every client, and for every context when Canopy
+// checks which of them run network-operator: it is parsed once and kept
+// until the file changes (a tool rewriting it every few hours).
+type parsed struct {
+	mod  time.Time
+	size int64
+	cfg  *clientcmdapi.Config
+}
+
+var (
+	parsedMu sync.Mutex
+	parsedKC = map[string]parsed{}
+)
+
+// parsedKubeconfig returns a copy of the file's config (callers may change it).
+func parsedKubeconfig(path string) (*clientcmdapi.Config, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	parsedMu.Lock()
+	defer parsedMu.Unlock()
+	if p, ok := parsedKC[path]; ok && p.mod.Equal(fi.ModTime()) && p.size == fi.Size() {
+		return p.cfg.DeepCopy(), nil
+	}
+	cfg, err := clientcmd.LoadFromFile(path)
+	if err != nil {
+		return nil, err
+	}
+	// as client-go's loading does: relative file names are relative to the kubeconfig
+	if err := clientcmd.ResolveLocalPaths(cfg); err != nil {
+		return nil, err
+	}
+	parsedKC[path] = parsed{fi.ModTime(), fi.Size(), cfg}
+	return cfg.DeepCopy(), nil
 }
 
 // New connects to the cluster.

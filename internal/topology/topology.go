@@ -8,6 +8,7 @@ package topology
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"sort"
 	"strings"
@@ -143,6 +144,9 @@ const (
 	LinkMissing    = "missing"    // intended, LLDP runs, but sees nothing
 	LinkUnexpected = "unexpected" // seen by LLDP, not intended
 	LinkUnknown    = "unknown"    // intended; there is no LLDP data to judge it
+	// LinkNaming: intended and seen, but the operator reports PortMismatch only
+	// because the two ends write the port differently (eth1/53, Ethernet1/53)
+	LinkNaming = "naming"
 )
 
 // Link is a physical link.
@@ -155,6 +159,7 @@ type Link struct {
 	Observed bool     `json:"observed"` // by LLDP
 	Detail   string   `json:"detail,omitempty"`
 	Sources  []string `json:"sources"` // where it comes from, readable
+	forms    []string // how the sources write the far port
 }
 
 // Ref is a reference from one object's spec to another object.
@@ -490,6 +495,7 @@ func (b *builder) linksFromObjects() {
 			if host, port, ok := strings.Cut(raw, "::"); ok {
 				l := b.link(local, b.endpointFor(ns, host, "", port))
 				l.Intended = true
+				l.addForm(port)
 				l.addSource(fmt.Sprintf("annotation on %s: %s", at.obj.Name, raw))
 			}
 		}
@@ -497,6 +503,7 @@ func (b *builder) linksFromObjects() {
 		for _, n := range at.port.Iface.Neighbors {
 			l := b.link(local, b.endpointFor(ns, n.SystemName, n.ChassisID, n.PortID))
 			l.Observed = true
+			l.addForm(n.PortID)
 			src := fmt.Sprintf("LLDP on %s %s: %s %s", at.dev.Name, at.port.Name, firstNonEmpty(n.SystemName, n.ChassisID), n.PortID)
 			if n.Validation != "" {
 				src += " (" + n.Validation + ")"
@@ -528,7 +535,7 @@ func (b *builder) annotation(r *Resource, key string) string { return r.Annotati
 // endpointFor resolves an LLDP or annotation peer to a Device port, or an
 // external node.
 func (b *builder) endpointFor(ns, host, chassis, port string) Endpoint {
-	if d := b.hosts[strings.ToLower(ns+"/"+host)]; d != nil && host != "" {
+	if d := b.device(ns, host); d != nil {
 		name := port
 		for _, p := range d.Ports {
 			if PortKey(p.Name) == PortKey(port) {
@@ -546,6 +553,23 @@ func (b *builder) endpointFor(ns, host, chassis, port string) Endpoint {
 	}
 	e := b.external(host, chassis, port)
 	return Endpoint{Node: e.ID, Port: port}
+}
+
+// device finds the Device a neighbor name means: its name or reported
+// hostname, or, for a name with a domain (LLDP often announces
+// spine01.example.net), the part before the first dot. An IP address is never
+// shortened.
+func (b *builder) device(ns, host string) *Device {
+	if host == "" {
+		return nil
+	}
+	if d := b.hosts[strings.ToLower(ns+"/"+host)]; d != nil {
+		return d
+	}
+	if short, _, ok := strings.Cut(host, "."); ok && short != "" && net.ParseIP(host) == nil {
+		return b.hosts[strings.ToLower(ns+"/"+short)]
+	}
+	return nil
 }
 
 func (b *builder) external(name, chassis, port string) *External {
@@ -593,6 +617,13 @@ func (b *builder) link(x, y Endpoint) *Link {
 	return l
 }
 
+// addForm records how a source writes the link's far port.
+func (l *Link) addForm(p string) {
+	if p != "" && p != "?" && !contains(l.forms, p) {
+		l.forms = append(l.forms, p)
+	}
+}
+
 func (l *Link) addSource(s string) {
 	if !contains(l.Sources, s) {
 		l.Sources = append(l.Sources, s)
@@ -606,6 +637,13 @@ func (b *builder) judge(l *Link) {
 		l.State = LinkVerified
 		if strings.HasPrefix(l.Detail, "operator: ") {
 			l.State = LinkMismatch
+			// what's intended and what LLDP sees landed on this one link, so
+			// the ports are the same once their names are normalized: the
+			// operator compared the names as written
+			if l.Detail == "operator: PortMismatch" {
+				l.State = LinkNaming
+				l.Detail = "the operator reports PortMismatch, but the intended port and the one LLDP sees are the same port written differently (" + b.portForms(l) + ")"
+			}
 		}
 	case l.Intended:
 		l.State = LinkMissing
@@ -626,6 +664,15 @@ func (b *builder) judge(l *Link) {
 	default:
 		l.State = LinkUnexpected
 	}
+}
+
+// portForms lists how the link's sources write its far port, e.g.
+// "eth1/53 = Ethernet1/53".
+func (b *builder) portForms(l *Link) string {
+	if len(l.forms) < 2 {
+		return "the same port"
+	}
+	return strings.Join(l.forms, " = ")
 }
 
 // silentExternal is the unmanaged end of a link when LLDP has never seen

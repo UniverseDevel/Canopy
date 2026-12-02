@@ -603,6 +603,9 @@ tr.muted td { color: var(--muted); }
 .topo-port { cursor: pointer; }
 .topo-port rect { stroke-width: 1.2; }
 .topo-port .pname { fill: #fff; font: 600 9px var(--mono); pointer-events: none; }
+.topo-bundle rect { fill: var(--panel); stroke: var(--muted); stroke-dasharray: 3 2; }
+.topo-bundle .pname { fill: var(--text); }
+.topo-link.bundle .line { stroke-width: 3; }
 .topo-port.pt-free .pname { fill: var(--muted); }
 .topo-port .topo-ip { pointer-events: none; }
 .topo-port.sel rect { stroke: var(--accent); stroke-width: 2.5; }
@@ -615,16 +618,19 @@ tr.muted td { color: var(--muted); }
 .topo-link .hit { fill: none; stroke: transparent; stroke-width: 10; }
 .topo-link .line { fill: none; stroke-width: 2; }
 .topo-link:hover .line, .topo-link.sel .line { stroke-width: 4; }
-.lk-verified .line { stroke: #2f9e6e; } .lk-mismatch .line { stroke: #d9534f; }
+.lk-verified .line { stroke: #2f9e6e; } .lk-mismatch .line { stroke: #d9534f; } .lk-naming .line { stroke: #c9a227; }
 .lk-missing .line { stroke: #e08a1e; stroke-dasharray: 6 4; } .lk-unexpected .line { stroke: #8e5bd0; stroke-dasharray: 2 4; }
 .lk-unknown .line { stroke: #9aa1ad; stroke-dasharray: 6 4; }
-.topo-ip { fill: var(--muted); font: 9.5px var(--mono); }
+/* a halo in the drawing's background: lines passing behind an address don't hide it */
+.topo-ip { fill: var(--muted); font: 9.5px var(--mono); paint-order: stroke; stroke: var(--panel); stroke-width: 3.5px; stroke-linejoin: round; }
+.topo-addr { fill: var(--text); opacity: .8; font: 10px var(--mono); }
 .topo-legend { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); }
 .topo-legend span { display: inline-flex; align-items: center; gap: 4px; }
 /* legend swatches: same colour and pattern as the lines they stand for */
 .topo-legend i.lk { display: inline-block; width: 22px; height: 0; border-top: 3px solid var(--muted); }
 .topo-legend i.lk.lk-verified { border-top-color: #2f9e6e; }
 .topo-legend i.lk.lk-mismatch { border-top-color: #d9534f; }
+.topo-legend i.lk.lk-naming { border-top-color: #c9a227; }
 .topo-legend i.lk.lk-missing { border-top-color: #e08a1e; border-top-style: dashed; }
 .topo-legend i.lk.lk-unexpected { border-top-color: #8e5bd0; border-top-style: dotted; }
 .topo-legend i.lk.lk-unknown { border-top-color: #9aa1ad; border-top-style: dashed; }
@@ -632,6 +638,7 @@ tr.muted td { color: var(--muted); }
 .lk-tag.lk-verified { background: #2f9e6e22; color: #1f7a5a; } .lk-tag.lk-mismatch { background: #d9534f22; color: var(--err); }
 .lk-tag.lk-missing { background: #e08a1e22; color: #a8650f; } .lk-tag.lk-unexpected { background: #8e5bd022; color: #7244b0; }
 .lk-tag.lk-unknown { background: #9aa1ad22; color: var(--muted); }
+.lk-tag.lk-naming { background: #c9a22722; color: #9a7a12; }
 .lk-tag { margin-right: 4px; }
 .topo-dev.chg .topo-box, .topo-port.chg rect { stroke: #e0a400 !important; stroke-width: 3 !important; }
 .topo-link.chg .line { stroke-width: 5; }
@@ -750,3 +757,28 @@ tr.muted td { color: var(--muted); }
 .topo-gnode .topo-box { stroke-dasharray: 6 3; stroke-width: 1.5; }
 .topology.op-split.side-hidden { grid-template-columns: minmax(0, 1fr); }
 .topology.side-hidden > .topo-side { display: none; }
+
+/* trace: picking its ends on the drawing; what can be picked pulses, the rest fades */
+.topo-svg.picking .topo-dev:not(.pickable):not(.picked):not(.pick-in),
+.topo-svg.picking .topo-dev.pick-in .topo-port:not(.pickable):not(.picked),
+.topo-svg.picking .topo-link, .topo-svg.picking .topo-over { opacity: .3; }
+.topo-svg.picking .pickable { cursor: crosshair; }
+.topo-svg.picking .pickable > rect { stroke: var(--accent); animation: topo-pick 1.4s ease-in-out infinite; }
+.topo-svg.picking .picked > rect { stroke: #e0a400; stroke-width: 3.5; }
+@keyframes topo-pick { 0%, 100% { stroke-width: 1.5px; stroke-opacity: 1; } 50% { stroke-width: 7px; stroke-opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .topo-svg.picking .pickable > rect { animation: none; stroke-width: 3px; } }
+.pick-badge { pointer-events: none; }
+.pick-badge circle { fill: #e0a400; stroke: var(--panel); stroke-width: 1.5; }
+.pick-badge text { fill: #fff; font: 700 10px var(--mono); }
+.topo-pickhint { color: var(--muted); }
+.topo-pickmenu { position: absolute; z-index: 5; display: flex; flex-direction: column; gap: 4px; max-width: 250px; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, .2); }
+.topo-pickmenu button { text-align: left; }
+.topo-pickmenu[hidden] { display: none; }
+
+/* trace path colours, one per equal-cost path */
+.trace-path.tc0 { stroke: #e0a400; } .trace-dot.tc0 { fill: #e0a400; } .swatch.tc0 { background: #e0a400; }
+.trace-path.tc1 { stroke: #3b7dd8; } .trace-dot.tc1 { fill: #3b7dd8; } .swatch.tc1 { background: #3b7dd8; }
+.trace-path.tc2 { stroke: #8e5bd0; } .trace-dot.tc2 { fill: #8e5bd0; } .swatch.tc2 { background: #8e5bd0; }
+.trace-path.tc3 { stroke: #2f9e6e; } .trace-dot.tc3 { fill: #2f9e6e; } .swatch.tc3 { background: #2f9e6e; }
+.trace-path.tc4 { stroke: #c0612b; } .trace-dot.tc4 { fill: #c0612b; } .swatch.tc4 { background: #c0612b; }
+.trace-path.tc5 { stroke: #d9534f; } .trace-dot.tc5 { fill: #d9534f; } .swatch.tc5 { background: #d9534f; }

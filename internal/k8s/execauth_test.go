@@ -192,3 +192,33 @@ func TestNoDevicesSaysWhichCluster(t *testing.T) {
 		t.Fatalf("%+v", ae)
 	}
 }
+
+func TestKubeconfigIsParsedOnceUntilItChanges(t *testing.T) {
+	kc := t.TempDir() + "/config"
+	write := func(server string) {
+		cfg := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- {name: c, cluster: {server: %q}}\nusers:\n- {name: u, user: {token: x}}\ncontexts:\n- {name: a, context: {cluster: c, user: u}}\n- {name: b, context: {cluster: c, user: u}}\n", server)
+		if err := os.WriteFile(kc, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("https://one.example:6443")
+	rc, err := loader(Options{Kubeconfig: kc, Context: "b"}).ClientConfig()
+	if err != nil || rc.Host != "https://one.example:6443" {
+		t.Fatalf("%v %v", rc, err)
+	}
+	// a change to the file is seen (another size, so even a coarse mtime tells)
+	write("https://another-one.example:6443")
+	if rc, err = loader(Options{Kubeconfig: kc, Context: "a"}).ClientConfig(); err != nil || rc.Host != "https://another-one.example:6443" {
+		t.Fatalf("after a rewrite: %v %v", rc, err)
+	}
+	// a copy each time: changing one doesn't change the next
+	c1, _ := parsedKubeconfig(kc)
+	c1.Clusters["c"].Server = "changed"
+	if c2, _ := parsedKubeconfig(kc); c2.Clusters["c"].Server == "changed" {
+		t.Fatal("the kept config was changed through a copy")
+	}
+	ctxs, cur, err := Contexts(Options{Kubeconfig: kc})
+	if err != nil || len(ctxs) != 2 || cur != "" {
+		t.Fatalf("contexts %v %q %v", ctxs, cur, err)
+	}
+}

@@ -118,6 +118,40 @@ func TestExternalPeerFromAnnotationAndLLDP(t *testing.T) {
 	}
 }
 
+func TestLLDPNameWithADomainIsTheDevice(t *testing.T) {
+	// LLDP announces the spine with its domain; the link is the intended one
+	objs := []k8s.Object{
+		device("spine01", "spine01", "eth1/1"),
+		device("leaf01", "leaf01", "eth1/34"),
+		iface("spine01-eth1-1", "spine01", "eth1/1", "leaf01-eth1-34", [3]string{"leaf01.net.example.com", "Ethernet1/34", "Verified"}),
+		iface("leaf01-eth1-34", "leaf01", "eth1/34", "spine01-eth1-1", [3]string{"spine01.net.example.com", "Ethernet1/1", "Verified"}),
+	}
+	g := Build(objs, nil)
+	if len(g.Externals) != 0 || len(g.Links) != 1 {
+		t.Fatalf("externals %+v, links %+v", g.Externals, g.Links)
+	}
+	if l := linkOf(t, g, "lab/spine01", "eth1/1", "lab/leaf01", "eth1/34"); l.State != LinkVerified {
+		t.Errorf("state %s: %v", l.State, l.Sources)
+	}
+	// an address is never cut at its dots
+	g = Build([]k8s.Object{device("10", "10", "eth1/1"), iface("x", "10", "eth1/1", "", [3]string{"10.0.0.1", "eth1", ""})}, nil)
+	if len(g.Externals) != 1 || g.Externals[0].Name != "10.0.0.1" {
+		t.Fatalf("an IP neighbor matched a Device: %+v", g.Externals)
+	}
+}
+
+func TestOperatorPortMismatchOnTheSamePortIsNaming(t *testing.T) {
+	// the annotation says eth1/53, LLDP says Ethernet1/53: the operator
+	// compares the names as written and reports PortMismatch
+	up := iface("agg-eth1-8", "agg", "eth1/8", "", [3]string{"access01", "Ethernet1/53", "PortMismatch"})
+	up.Annotations = map[string]string{NeighborRawAnnotation: "access01::eth1/53"}
+	g := Build([]k8s.Object{device("agg", "agg", "eth1/8"), up}, nil)
+	l := linkOf(t, g, "lab/agg", "eth1/8", "ext:access01", "eth1/53")
+	if l.State != LinkNaming || !strings.Contains(l.Detail, "eth1/53 = Ethernet1/53") {
+		t.Fatalf("state %s, detail %q", l.State, l.Detail)
+	}
+}
+
 func TestLinkStates(t *testing.T) {
 	notImpl := func(o k8s.Object) k8s.Object {
 		o.Status = map[string]any{"conditions": []any{cond("Ready", "False", "NotImplemented")}}

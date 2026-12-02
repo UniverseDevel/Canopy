@@ -49,10 +49,33 @@ function s<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, s
 }
 
 // Roles in drawing order, top to bottom; unknown roles go below them.
-const ROLE_ORDER = ["superspine", "spine", "border", "border-leaf", "borderleaf", "leaf", "access", "server", "host"];
+// More than CROWD neighbors on the same switches are one box until opened;
+// opened, they wrap in rows of COLS.
+const CROWD = 8, COLS = 8, WRAP_GAP = 18;
+// left to right: card width, port pitch along a side, gap between groups;
+// a card's text: line height and character width
+const CARD_W = 240, PSTEP = 24, GROUP_GAP = 60, LINE_H = 14, CH = 6.3;
+// where a link leaves a node, and the direction it leaves in
+interface PortAt { x: number; y: number; dx: number; dy: number }
+interface Crowd { id: string; key: string; mac: boolean; members: TopoExternal[] }
+
+const ROLE_ORDER = ["superspine", "spine", "border", "border-leaf", "borderleaf", "aggregation", "leaf", "tor", "access", "server", "host"];
+// Other ways inventories write the roles: abbreviations, and a prefix naming
+// the fabric (evpn-spine, evpn-leaf).
+const ROLE_ALIAS: Record<string, string> = { "super-spine": "superspine", ss: "superspine", brd: "border", bl: "border", agg: "aggregation", "top-of-rack": "tor" };
+function normRole(v: string): string {
+  const r = v.trim().toLowerCase();
+  if (ROLE_ORDER.includes(r)) return r;
+  if (ROLE_ALIAS[r]) return ROLE_ALIAS[r];
+  // the last part of evpn-spine, fabric_leaf
+  const last = r.split(/[-_ ]/).pop() ?? "";
+  if (ROLE_ORDER.includes(last)) return last;
+  return ROLE_ALIAS[last] ?? r;
+}
 const LINK_TEXT: Record<string, string> = {
   verified: "Verified: intended, and LLDP sees exactly this neighbor.",
   mismatch: "Mismatch: intended, but LLDP sees a different neighbor or port.",
+  naming: "Naming: intended and seen on the same port, but the operator reports PortMismatch because the two ends write the port differently (eth1/53 and Ethernet1/53). The cabling is right.",
   missing: "Missing: intended, LLDP runs, but sees no neighbor on these ports.",
   unexpected: "Unexpected: LLDP sees this neighbor, but no label or annotation intends it.",
   unknown: "Unknown: intended, but there is no LLDP data for these ports (the provider doesn't report neighbors, or the Interface isn't configured).",
@@ -113,6 +136,15 @@ export function topologyTab(ctx: TopoContext) {
   const unusedChk = h("input", { type: "checkbox", checked: store.get("unused") === "1" });
   const ipChk = h("input", { type: "checkbox", checked: store.get("ips", "1") === "1" });
   const liveChk = h("input", { type: "checkbox", checked: store.get("live", "1") === "1" });
+  // left to right (tiers as columns, tall cards with ports on their sides) or
+  // top down; kept per cluster
+  const dirSel = h("select", { title: "Direction: left to right (tiers as columns, ports on the cards' sides) or top down (tiers as rows)" },
+    h("option", { value: "lr" }, "→ Left to right"), h("option", { value: "td" }, "↓ Top down")) as HTMLSelectElement;
+  dirSel.value = store.get("dir", "lr");
+  dirSel.addEventListener("change", () => { store.set("dir", dirSel.value); fitted = false; draw(); });
+  // many neighbors on the same switches in one box with a count (off: all shown)
+  const crowdChk = h("input", { type: "checkbox", checked: store.get("crowds") === "1" }) as HTMLInputElement;
+  crowdChk.addEventListener("change", () => { store.set("crowds", crowdChk.checked ? "1" : "0"); fitted = false; draw(); });
   const layerSel = h("select", { title: "What to draw over the devices" },
     h("option", { value: "physical" }, "Physical"), h("option", { value: "underlay" }, "Underlay"), h("option", { value: "overlay" }, "Overlay"));
   const storedLayer = () => ({ routing: "underlay" } as Record<string, string>)[store.get("layer", "physical")] ?? store.get("layer", "physical");
@@ -128,7 +160,7 @@ export function topologyTab(ctx: TopoContext) {
   const namespaces = new Set<string>();
   const wantNs = store.get("ns", "");
   if (wantNs) { namespaces.add(wantNs); nsSel.append(h("option", { value: wantNs }, wantNs)); nsSel.value = wantNs; }
-  nsSel.addEventListener("change", () => { store.set("ns", nsSel.value); fingerprints = null; trace = null; fitted = false; load(); });
+  nsSel.addEventListener("change", () => { store.set("ns", nsSel.value); fingerprints = null; trace = null; pick = null; showPick(); fitted = false; load(); });
   function fillNamespaces() {
     const cur = nsSel.value;
     clear(nsSel);
@@ -138,12 +170,21 @@ export function topologyTab(ctx: TopoContext) {
   // the trace bar: pick where a frame starts and ends, by host or by port
   const traceFrom = h("select", { title: "Where the frame starts: a host, or a port carrying a VNI" }) as HTMLSelectElement;
   const traceTo = h("select", { title: "Where it goes: a host or port on the same VNI" }) as HTMLSelectElement;
+  // picking the ends on the drawing instead: the button and what to click next
+  const pickBtn = h("button", { class: "small toggle", title: "Pick where the frame starts and where it goes by clicking them on the drawing", onclick: () => { if (pick) stopPicking(); else startPicking(); } }, "⌖ Pick on the drawing");
+  const pickHintEl = h("span", { class: "small topo-pickhint" });
+  const pickMenuEl = h("div", { class: "topo-pickmenu", hidden: true });
   const traceBar = h("div", { class: "row topo-tracebar", hidden: true },
     h("b", { class: "small" }, "Trace a frame"),
     h("label", { class: "small" }, "from ", traceFrom), h("label", { class: "small" }, "to ", traceTo),
-    h("button", { class: "small primary", onclick: () => { const f = endOf(traceFrom.value), to = endOf(traceTo.value); if (f && to) runTrace(f.vni, f.end, to.end); } }, "Trace"),
-    h("button", { class: "small", title: "Close the trace bar and remove the trace", onclick: () => { traceBar.hidden = true; trace = null; capture = null; select({ t: "cluster" }); } }, "✕"));
-  traceFrom.addEventListener("change", () => fillTraceTo());
+    h("button", { class: "small primary", onclick: () => { const f = endOf(traceFrom.value), to = endOf(traceTo.value); if (f && to) { pick = null; showPick(); runTrace(f.vni, f.end, to.end); } } }, "Trace"),
+    pickBtn, pickHintEl,
+    h("button", { class: "small", title: "Close the trace bar and remove the trace", onclick: () => { traceBar.hidden = true; trace = null; capture = null; pick = null; showPick(); select({ t: "cluster" }); } }, "✕"));
+  traceFrom.addEventListener("change", () => {
+    fillTraceTo();
+    // picking: the list chose where it starts
+    if (pick) { pick.from = endOf(traceFrom.value); showPick(); draw(); }
+  });
   for (const [el, k] of [[groupKey, "groupKey"], [roleKey, "roleKey"], [bgwKey, "bgwKey"]] as const) {
     el.addEventListener("change", () => { store.set(k, el.value.trim()); fitted = false; draw(); if (k === "groupKey") ctx.groupingChanged?.(); });
   }
@@ -164,11 +205,13 @@ export function topologyTab(ctx: TopoContext) {
     keyList,
     h("label", { class: "check small", title: "Draw every port the device reports, not only the configured or linked ones" }, unusedChk, "All ports"),
     h("label", { class: "check small", title: "Show interface addresses next to the ports" }, ipChk, "IPs"),
+    dirSel,
+    h("label", { class: "check small", title: `Sum up more than ${CROWD} neighbors on the same switches (servers, NICs LLDP knows only by MAC address) in one box with a count, and their ports in one bundle` }, crowdChk, "Sum up crowds"),
     h("label", { class: "check small", title: "Reload every 10 seconds while this tab is open; changes are highlighted" }, liveChk, "Live"),
     h("button", { class: "small icon", title: "Reload now", onclick: () => load() }, "↻"),
     h("button", { class: "small", title: "Fit the drawing into the view", onclick: () => { fitted = false; fit(); } }, "Fit"),
-    h("button", { class: "small", title: "Collapse every group into one box (click a group's name to expand it)", onclick: () => { store.set("collapsed", JSON.stringify(graph ? [...new Set(graph.devices.map((d) => label(d, groupKey.value.trim())).filter(Boolean))] : [])); fitted = false; draw(); } }, "Collapse all"),
-    h("button", { class: "small", title: "Expand every group", onclick: () => { store.set("collapsed", "[]"); fitted = false; draw(); } }, "Expand all"),
+    h("button", { class: "small", title: "Collapse every group into one box (click a group's name to expand it)", onclick: () => { store.set("collapsed", JSON.stringify(graph ? [...new Set(graph.devices.map((d) => label(d, groupKey.value.trim())).filter(Boolean))] : [])); openCrowds = new Set(); fitted = false; draw(); } }, "Collapse all"),
+    h("button", { class: "small", title: "Expand every group, and every box that sums up many neighbors", onclick: () => { store.set("collapsed", "[]"); openCrowds = new Set(crowdIds); fitted = false; draw(); } }, "Expand all"),
     h("span", { class: "grow" }),
     h("button", { class: "small", title: "Save the whole drawing as it is shown (layer, groups, selection) as an SVG file", onclick: () => exportAs("svg") }, "SVG"),
     h("button", { class: "small", title: "Save the whole drawing as it is shown as a PNG image (twice the screen size)", onclick: () => exportAs("png") }, "PNG"),
@@ -207,7 +250,7 @@ export function topologyTab(ctx: TopoContext) {
       h("span", { title: "Reported by the device, no Interface configures it" }, h("i", { class: "pt pt-free" }), "unconfigured")];
     switch (layer_()) {
       case "physical":
-        append(legend, ...["verified", "mismatch", "missing", "unexpected", "unknown"].map((st) => h("span", { title: LINK_TEXT[st] }, h("i", { class: "lk lk-" + st }), st)), ...ports);
+        append(legend, ...["verified", "naming", "mismatch", "missing", "unexpected", "unknown"].map((st) => h("span", { title: LINK_TEXT[st] }, h("i", { class: "lk lk-" + st }), st)), ...ports);
         break;
       case "underlay":
         append(legend, h("span", { title: "OSPF or IS-IS adjacency, over the physical link" }, h("i", { class: "ss ospf" }), "OSPF / IS-IS"),
@@ -237,7 +280,7 @@ export function topologyTab(ctx: TopoContext) {
     side, changesBox);
 
   const el = h("div", { class: "topology op-split" },
-    h("div", { class: "topo-main" }, toolbar, traceBar, h("div", { class: "topo-stage" }, canvas, empty, status), legend),
+    h("div", { class: "topo-main" }, toolbar, traceBar, h("div", { class: "topo-stage" }, canvas, empty, status, pickMenuEl), legend),
     aside);
   function setSide(show: boolean) {
     store.set("side", show ? "1" : "0");
@@ -273,6 +316,22 @@ export function topologyTab(ctx: TopoContext) {
   window.addEventListener("mouseup", () => { setTimeout(() => { drag = null; }, 0); });
   const clicked = (fn: () => void) => (e: Event) => { e.stopPropagation(); if (drag?.moved) return; fn(); };
   svg.addEventListener("click", () => { if (!drag?.moved) select({ t: "cluster" }); });
+  // picking a trace's ends: a click on a highlighted host or port picks it
+  // (before the element's own click); a summed-up crowd or a collapsed group
+  // still opens; a click on nothing stops picking
+  svg.addEventListener("click", (e: MouseEvent) => {
+    if (!pick || drag?.moved) return;
+    const t = e.target as Element;
+    const k = t.closest("[data-pick]")?.getAttribute("data-pick") ?? "";
+    if (k.startsWith("c:") || (!k && t.closest(".topo-gnode, .topo-group-label.toggle"))) return;
+    e.stopPropagation();
+    if (k) pickAt(k, e);
+    else if (!t.closest(".topo-dev, .topo-port, .topo-link, .topo-over > *")) stopPicking();
+  }, true);
+  window.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || !pick || !el.isConnected || el.closest("[hidden]")) return;
+    if (!pickMenuEl.hidden) pickMenuEl.hidden = true; else stopPicking();
+  });
 
   function applyView() { layer.setAttribute("transform", `translate(${view.x},${view.y}) scale(${view.k})`); }
 
@@ -332,6 +391,15 @@ export function topologyTab(ctx: TopoContext) {
       if (guess) { store.set("groupKey", guess); ctx.groupingChanged?.(); }
     }
     if (!store.get("bgwKey") && !bgwKey.value) bgwKey.value = [...keys].find((k) => /(^|\/)bgw$/.test(k)) ?? "";
+    // the role label: when the one set names no known role on any Device (an
+    // inventory with its own labels), the label whose values name the most
+    // roles (spine, border, aggregation, leaf, ToR, …); saved for this cluster
+    const known = (k: string) => new Set(graph!.devices.map((d) => normRole(label(d, k))).filter((r) => ROLE_ORDER.includes(r)));
+    if (!known(roleKey.value.trim()).size) {
+      const best = [...keys].filter((k) => /role/i.test(k)).map((k) => ({ k, n: known(k).size })).filter((x) => x.n)
+        .sort((a, b) => b.n - a.n || a.k.localeCompare(b.k))[0];
+      if (best) { roleKey.value = best.k; store.set("roleKey", best.k); }
+    }
     // segments offered in the VNI picker
     const want = vniSel.value || store.get("vni");
     clear(vniSel);
@@ -396,19 +464,26 @@ export function topologyTab(ctx: TopoContext) {
     fitted = false;
     draw();
   }
-  // node ID -> collapsed group it is hidden in (devices, and the hosts under them)
+  // node ID -> collapsed group it is hidden in (devices, and the hosts under
+  // them), or the crowd box it is summed up in
   let hiddenIn = new Map<string, string>();
+  // crowds shown one box per neighbor (by crowd ID); the others are one box
+  let openCrowds = new Set<string>();
+  let crowdIds: string[] = [];
+  // the direction drawn last (link curves and arcs follow it)
+  let lrNow = false;
 
   // ----- layout and drawing -----
   const label = (d: TopoDevice, key: string) => (key ? d.labels?.[key] ?? "" : "");
   // a Device's role: its role label, else a role word in its name
   // ("az1-spine02", "bl-leaf1"), else ""
   const roleOf = (d: TopoDevice) => {
-    const r = label(d, roleKey.value.trim()).toLowerCase();
+    const r = normRole(label(d, roleKey.value.trim()));
     if (r && ROLE_ORDER.includes(r)) return r;
+    // a role word in the name (site1-sw01a-spine-mgmt, leaf01)
     const words = d.name.toLowerCase().split(/[^a-z]+/);
     if (words.some((w) => w === "superspine" || w === "ss")) return "superspine";
-    for (const role of ROLE_ORDER) if (words.includes(role)) return role;
+    for (const w of words) if (ROLE_ORDER.includes(normRole(w)) && normRole(w) !== "host") return normRole(w);
     return r;
   };
   const roleRank = (r: string) => { const i = ROLE_ORDER.indexOf(r.toLowerCase()); return i >= 0 ? i : r ? 50 : 60; };
@@ -440,7 +515,10 @@ export function topologyTab(ctx: TopoContext) {
 
   function draw() {
     clear(layer);
-    hl = computeHL();
+    // picking a trace's ends: what can be clicked instead of the highlight
+    pickables = pickTargets();
+    svg.classList.toggle("picking", !!pick);
+    hl = pick ? null : computeHL();
     svg.classList.toggle("dim", !!hl);
     const lay = layer_();
     svg.dataset.layer = lay;
@@ -452,11 +530,16 @@ export function topologyTab(ctx: TopoContext) {
     empty.hidden = g.devices.length > 0;
     canvas.hidden = g.devices.length === 0;
     if (!g.devices.length) { empty.textContent = "No Devices in this cluster."; return; }
+    // left to right: tiers are columns, devices tall cards with their ports on
+    // the sides; top down: tiers are rows, ports on the top and bottom edges
+    const lr = dirSel.value === "lr";
+    lrNow = lr;
+    const sumUp = crowdChk.checked;
 
     const linkedPorts = new Set<string>();
     for (const l of g.links) { linkedPorts.add(l.a.node + "|" + l.a.port); linkedPorts.add(l.b.node + "|" + l.b.port); }
 
-    // groups -> rows -> devices
+    // groups -> tiers -> devices
     const gk = groupKey.value.trim(), rk = roleKey.value.trim();
     const groups = new Map<string, TopoDevice[]>();
     for (const d of g.devices) {
@@ -464,17 +547,12 @@ export function topologyTab(ctx: TopoContext) {
       (groups.get(k) ?? groups.set(k, []).get(k)!).push(d);
     }
     const groupNames = [...groups.keys()].sort((a, b) => (a.startsWith("(no ") ? 1 : 0) - (b.startsWith("(no ") ? 1 : 0) || a.localeCompare(b));
-    // ports sit further apart when their addresses are shown under them
+    // top down: ports sit further apart when their addresses are shown under them
     const pw = ipChk.checked ? 100 : PW;
-    const boxW = (d: TopoDevice) => {
-      const n = d.ports.filter((p) => shown(p, linkedPorts, d)).length;
-      return Math.max(BOX_MIN, n * pw + 20);
-    };
     const pos = new Map<string, Placed>();
     const groupBox: { name: string; x: number; y: number; w: number; h: number }[] = [];
     const devGroup = new Map<string, number>();
-    let x = 0;
-    // Tiers, shared by every group so a row means the same everywhere:
+    // Tiers, shared by every group so a row (column) means the same everywhere:
     // super spines (and unmanaged boxes joining sites or spines, a DCI router),
     // spines, leaves and border gateways, other roles, hosts.
     const tierOf = (d: TopoDevice) => {
@@ -489,12 +567,17 @@ export function topologyTab(ctx: TopoContext) {
     const devById = new Map(g.devices.map((d) => [d.id, d]));
     const peersOf = (id: string) => [...new Set(g.links.filter((l) => l.a.node === id || l.b.node === id).map((l) => (l.a.node === id ? l.b.node : l.a.node)))];
     // A neighbor linked only to leaves of one group (a host, single or
-    // dual-homed) sits under them; one linked to leaves or border gateways of
-    // several groups (a DCI router) sits between those groups, level with
-    // them; others (a core above the spines) go in the top tier.
+    // dual-homed) sits next to them in the host tier; one linked to leaves or
+    // border gateways of several groups (a DCI router) sits between those
+    // groups, level with them; others (a core above the spines) go in the
+    // first tier.
     const hostOf = new Map<string, string[]>();
     const betweenAfter = new Map<number, TopoExternal[]>();
     const between = new Set<string>();
+    // a neighbor without a link (a BGP peer address) means nothing in the
+    // physical layer; the others draw it with its sessions
+    const linkedNodes = new Set(g.links.flatMap((l) => [l.a.node, l.b.node]));
+    const offLayer = (e: TopoExternal) => lay === "physical" && !linkedNodes.has(e.id);
     for (const e of g.externals) {
       const ds = peersOf(e.id).map((id) => devById.get(id));
       if (!ds.length || !ds.every((d) => d && tierOf(d) >= 2)) continue;
@@ -503,103 +586,266 @@ export function topologyTab(ctx: TopoContext) {
       between.add(e.id);
       (betweenAfter.get(gs[0]) ?? betweenAfter.set(gs[0], []).get(gs[0])!).push(e);
     }
+    // The neighbors on each set of switches. With "Sum up crowds", more than
+    // CROWD of them (servers, NICs LLDP knows only by MAC address) are one box
+    // with a count until opened.
+    const under = new Map<string, TopoExternal[]>();
+    for (const e of g.externals) { const ds = hostOf.get(e.id); if (ds) { const k = [...ds].sort().join(","); (under.get(k) ?? under.set(k, []).get(k)!).push(e); } }
+    const isMac = (n: string) => /^([0-9a-f]{4}\.){2}[0-9a-f]{4}$|^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(n);
+    const crowds: Crowd[] = [];
+    const hostItems = new Map<string, (TopoExternal | Crowd)[]>();
+    for (const [k, es] of under) {
+      const items: (TopoExternal | Crowd)[] = [];
+      for (const mac of [false, true]) {
+        const part = es.filter((e) => isMac(e.name) === mac).sort((a, b) => a.name.localeCompare(b.name));
+        const id = `crowd:${k}:${mac ? "mac" : "named"}`;
+        if (sumUp && part.length > CROWD && !openCrowds.has(id)) {
+          const c: Crowd = { id, key: k, mac, members: part };
+          crowds.push(c);
+          items.push(c);
+        } else items.push(...part);
+      }
+      hostItems.set(k, items);
+    }
+    crowdIds = !sumUp ? [] : [...under].flatMap(([k, es]) => [false, true].filter((mac) => es.filter((e) => isMac(e.name) === mac).length > CROWD).map((mac) => `crowd:${k}:${mac ? "mac" : "named"}`));
+    // a switch's ports into a summed-up crowd are one bundle ("×18"), with one
+    // line to the crowd's box instead of one per port
+    const crowdOfMember = new Map<string, Crowd>();
+    for (const c of crowds) for (const e of c.members) crowdOfMember.set(e.id, c);
+    const bundled = new Map<string, Crowd>(); // "device|port" -> crowd
+    for (const l of g.links) {
+      for (const [me, other] of [[l.a, l.b], [l.b, l.a]] as const) {
+        const c = crowdOfMember.get(other.node);
+        if (c && devById.has(me.node)) bundled.set(me.node + "|" + me.port, c);
+      }
+    }
+    const bundlesOf = (d: TopoDevice) => [...new Set(d.ports.filter((p) => bundled.has(d.id + "|" + p.name)).map((p) => bundled.get(d.id + "|" + p.name)!))];
+
     const used = new Set<number>(g.devices.map(tierOf));
-    if (g.externals.some((e) => !hostOf.has(e.id) && !between.has(e.id))) used.add(0);
+    if (g.externals.some((e) => !hostOf.has(e.id) && !between.has(e.id) && !offLayer(e))) used.add(0);
     if (between.size) used.add(2);
     if (hostOf.size) used.add(4);
     const tiers = [...used].sort((a, b) => a - b);
-    const tierY = (t: number) => 40 + tiers.indexOf(t) * (BOX_H + ROW_GAP);
 
-    // the boxes joining this group to a later one, in the gap after it
-    const placeBetween = (gi: number) => {
-      const es = (betweenAfter.get(gi) ?? []).sort((a, b) => a.name.localeCompare(b.name));
-      for (const e of es) { pos.set(e.id, { x, y: tierY(2), w: 150, h: BOX_H }); x += 150 + 30; }
-      if (es.length) x += COL_GAP - 30;
+    // ----- what a device card holds, and its size -----
+    // the tier a node is drawn in: a port faces its peer, up (left) towards a
+    // lower tier, down (right) otherwise
+    const nodeTier = (id: string) => { const d = devById.get(id); if (d) return tierOf(d); if (hostOf.has(id)) return 4; if (between.has(id)) return 2; return 0; };
+    const portPeer = new Map<string, string>();
+    for (const l of g.links) { portPeer.set(l.a.node + "|" + l.a.port, l.b.node); portPeer.set(l.b.node + "|" + l.b.port, l.a.node); }
+    const towardLower = (d: TopoDevice, port: string) => { const p = portPeer.get(d.id + "|" + port); return p !== undefined && nodeTier(p) < tierOf(d); };
+    const portsOf = (d: TopoDevice) => d.ports.filter((pt) => shown(pt, linkedPorts, d) && !bundled.has(d.id + "|" + pt.name));
+    const subText = (d: TopoDevice) => [isBgw(d) ? "BGW" : label(d, rk), d.model || shortProvider(d.provider ?? "")].filter(Boolean).join(" · ");
+    const linesOf = new Map(g.devices.map((d) => [d.id, cardLines(d, linkedPorts)]));
+    const keyW = (d: TopoDevice) => Math.max(0, ...linesOf.get(d.id)!.filter((l) => l.v).map((l) => l.k.length));
+    const textW = (d: TopoDevice) => {
+      const kw = keyW(d);
+      const line = Math.max(0, ...linesOf.get(d.id)!.map((l) => (l.v ? kw + 2 + l.v.length : l.k.length)));
+      return 28 + Math.max((d.name.length + 3) * 7.4, subText(d).length * CH, line * CH) + (lr ? 24 : 0);
     };
+    const linesH = (d: TopoDevice) => 50 + linesOf.get(d.id)!.length * LINE_H + 8;
+    const sideCount = (d: TopoDevice) => { const ps = portsOf(d); const lo = ps.filter((pt) => towardLower(d, pt.name)).length; return Math.max(lo, ps.length - lo + bundlesOf(d).length); };
+    const wOf = new Map(g.devices.map((d) => [d.id, lr ? Math.max(CARD_W, textW(d)) : Math.max(BOX_MIN, (portsOf(d).length + 2 * bundlesOf(d).length) * pw + 20, textW(d))]));
+    const hOf = new Map(g.devices.map((d) => [d.id, lr ? Math.max(BOX_H, linesH(d), sideCount(d) * PSTEP + 16) : Math.max(BOX_H, linesH(d))]));
+    const boxW = (d: TopoDevice) => wOf.get(d.id)!, boxH = (d: TopoDevice) => hOf.get(d.id)!;
+    const EXT = lr ? { w: 170, h: 44 } : { w: 150, h: BOX_H };
+
     const collapsed = gk ? collapsedSet() : new Set<string>();
     hiddenIn = new Map();
-    groupNames.forEach((gn, gi) => {
-      const devs = groups.get(gn)!;
-      const hostsHere = [...hostOf].filter(([, ds]) => ds.some((d) => devs.some((x) => x.id === d))).map(([e]) => e);
-      if (collapsed.has(gn)) {
-        const t = Math.min(...devs.map(tierOf));
-        const box = { x: x + GROUP_PAD, y: tierY(t), w: 230, h: BOX_H };
-        pos.set("grp:" + gn, box);
-        for (const d of devs) { pos.set(d.id, box); devGroup.set(d.id, gi); hiddenIn.set(d.id, gn); }
-        for (const e of hostsHere) { pos.set(e, box); hiddenIn.set(e, gn); }
-        groupBox.push({ name: gn, x, y: box.y - 40, w: box.w + GROUP_PAD * 2, h: BOX_H + 70 });
-        x += box.w + GROUP_PAD * 2 + COL_GAP;
-        placeBetween(gi);
-        return;
-      }
-      const rows = new Map<number, TopoDevice[]>();
-      for (const d of devs) { const t = tierOf(d); (rows.get(t) ?? rows.set(t, []).get(t)!).push(d); }
-      const ts = [...rows.keys()].sort((a, b) => a - b);
-      const rowW = ts.map((t) => rows.get(t)!.reduce((w, d) => w + boxW(d) + 30, -30));
-      // hosts under their leaves: the group is at least as wide as they are
-      const hostW = hostsHere.length * 146 - 16;
-      const gw = Math.max(...rowW, hostW) + GROUP_PAD * 2;
-      ts.forEach((t, ti) => {
-        const ds = rows.get(t)!.sort((a, b) => a.name.localeCompare(b.name));
-        let cx = x + GROUP_PAD + (gw - GROUP_PAD * 2 - rowW[ti]) / 2;
-        for (const d of ds) {
-          const w = boxW(d);
-          pos.set(d.id, { x: cx, y: tierY(t), w, h: BOX_H });
-          devGroup.set(d.id, gi);
-          cx += w + 30;
-        }
-      });
-      const top = tierY(ts[0]) - 40;
-      const bottom = (hostsHere.length ? tierY(4) : tierY(ts[ts.length - 1])) + BOX_H + 30;
-      groupBox.push({ name: gn, x, y: top, w: gw, h: bottom - top });
-      x += gw + COL_GAP;
-      placeBetween(gi);
-    });
-    // hosts in the host tier, under the leaves they hang off, side by side
-    // when several share them
-    const under = new Map<string, TopoExternal[]>();
-    for (const e of g.externals) { const ds = hostOf.get(e.id); if (ds) { const k = [...ds].sort().join(","); (under.get(k) ?? under.set(k, []).get(k)!).push(e); } }
     const hostRow: Placed[] = [];
-    for (const [k, es] of under) {
-      const ps = k.split(",").map((d) => pos.get(d)!).filter(Boolean);
-      if (!ps.length || es.every((e) => hiddenIn.has(e.id))) continue;
-      const cx = ps.reduce((s, p) => s + p.x + p.w / 2, 0) / ps.length;
-      const w = 130, gap = 16, span = es.length * w + (es.length - 1) * gap;
-      es.sort((a, b) => a.name.localeCompare(b.name)).forEach((e, i) => {
-        const p = { x: cx - span / 2 + i * (w + gap), y: tierY(4), w, h: BOX_H };
-        pos.set(e.id, p);
-        hostRow.push(p);
-      });
-    }
-    // the top tier: centred over what each box links to, pushed apart when
-    // two would overlap
-    const topRow: { e: TopoExternal; cx: number }[] = [];
-    for (const e of g.externals) {
-      if (hostOf.has(e.id) || between.has(e.id)) continue;
-      const ps = peersOf(e.id).map((id) => pos.get(id)).filter((p): p is Placed => !!p);
-      topRow.push({ e, cx: ps.length ? ps.reduce((s, p) => s + p.x + p.w / 2, 0) / ps.length : x + 75 });
-    }
-    const placeRow = (items: { x: number; w: number }[], gap: number) => {
-      items.sort((a, b) => a.x - b.x);
-      for (let i = 1; i < items.length; i++) items[i].x = Math.max(items[i].x, items[i - 1].x + items[i - 1].w + gap);
+    const openRuns: { id: string; n: number; x: number; y: number }[] = [];
+    const tops: Placed[] = [];
+    const topRow: { e: TopoExternal; c: number }[] = [];
+    const centre = (ids: string[]) => { const ps = ids.map((id) => pos.get(id)).filter((p): p is Placed => !!p); return ps.length ? ps.reduce((s, p) => s + (lr ? p.y + p.h / 2 : p.x + p.w / 2), 0) / ps.length : NaN; };
+    // items in a row (column) pushed apart where they overlap
+    const spread = (items: Placed[], gap: number) => {
+      const k: "x" | "y" = lr ? "y" : "x", n: "w" | "h" = lr ? "h" : "w";
+      items.sort((a, b) => a[k] - b[k]);
+      for (let i = 1; i < items.length; i++) items[i][k] = Math.max(items[i][k], items[i - 1][k] + items[i - 1][n] + gap);
     };
-    const tops = topRow.map(({ e, cx }) => { const p = { x: cx - 75, y: tierY(0), w: 150, h: BOX_H }; pos.set(e.id, p); return p; });
-    // super spine Devices share the row: keep the unmanaged boxes off them
-    const superDevs = g.devices.filter((d) => tierOf(d) === 0 && !hiddenIn.has(d.id)).map((d) => pos.get(d.id)!);
-    placeRow(tops, 30);
-    for (const p of tops) for (const q of superDevs) if (p.x < q.x + q.w + 30 && q.x < p.x + p.w + 30) p.x = q.x + q.w + 30;
-    placeRow(hostRow, 16);
+    const hideCrowd = (it: TopoExternal | Crowd, p: Placed) => { if ("members" in it) for (const e of it.members) { pos.set(e.id, p); hiddenIn.set(e.id, it.id); } };
+    const crowdRun = (k: string) => [false, true].map((mac) => ({ id: `crowd:${k}:${mac ? "mac" : "named"}`, n: (under.get(k) ?? []).filter((e) => isMac(e.name) === mac).length }))
+      .filter((r) => sumUp && openCrowds.has(r.id) && r.n > CROWD);
 
-
-    // which edge each linked port sits on: towards its peer
-    const portEdge = new Map<string, "top" | "bottom">();
-    for (const l of g.links) {
-      for (const [me, other] of [[l.a, l.b], [l.b, l.a]] as const) {
-        const a = pos.get(me.node), b = pos.get(other.node);
-        if (a && b) portEdge.set(me.node + "|" + me.port, b.y + 1 < a.y ? "top" : "bottom");
+    if (!lr) {
+      // ----- top down -----
+      let x = 0;
+      const tierHs = new Map(tiers.map((t) => [t, t === 4 ? BOX_H : Math.max(BOX_H, ...g.devices.filter((d) => tierOf(d) === t).map(boxH))]));
+      const tierY = (t: number) => { let y = 40; for (const u of tiers) { if (u === t) return y; y += tierHs.get(u)! + ROW_GAP; } return y; };
+      const hostRows = (devIds: Set<string>) => Math.max(0, ...[...hostItems].filter(([k]) => k.split(",").some((d) => devIds.has(d))).map(([, it]) => Math.ceil(it.length / COLS)));
+      const placeBetween = (gi: number) => {
+        const es = (betweenAfter.get(gi) ?? []).sort((a, b) => a.name.localeCompare(b.name));
+        for (const e of es) { pos.set(e.id, { x, y: tierY(2), w: EXT.w, h: EXT.h }); x += EXT.w + 30; }
+        if (es.length) x += COL_GAP - 30;
+      };
+      groupNames.forEach((gn, gi) => {
+        const devs = groups.get(gn)!;
+        const hostsHere = [...hostOf].filter(([, ds]) => ds.some((d) => devs.some((x) => x.id === d))).map(([e]) => e);
+        if (collapsed.has(gn)) {
+          const t = Math.min(...devs.map(tierOf));
+          const box = { x: x + GROUP_PAD, y: tierY(t), w: 230, h: BOX_H };
+          pos.set("grp:" + gn, box);
+          for (const d of devs) { pos.set(d.id, box); devGroup.set(d.id, gi); hiddenIn.set(d.id, gn); }
+          for (const e of hostsHere) { pos.set(e, box); hiddenIn.set(e, gn); }
+          groupBox.push({ name: gn, x, y: box.y - 40, w: box.w + GROUP_PAD * 2, h: BOX_H + 70 });
+          x += box.w + GROUP_PAD * 2 + COL_GAP;
+          placeBetween(gi);
+          return;
+        }
+        const rows = new Map<number, TopoDevice[]>();
+        for (const d of devs) { const t = tierOf(d); (rows.get(t) ?? rows.set(t, []).get(t)!).push(d); }
+        const ts = [...rows.keys()].sort((a, b) => a - b);
+        const rowW = ts.map((t) => rows.get(t)!.reduce((w, d) => w + boxW(d) + 30, -30));
+        // hosts under their leaves: the group is at least as wide as they are
+        const ids = new Set(devs.map((d) => d.id));
+        const hostW = [...hostItems].filter(([k]) => k.split(",").some((d) => ids.has(d))).reduce((w, [, it]) => w + Math.min(it.length, COLS) * 146, 0) - 16;
+        const gw = Math.max(...rowW, hostW) + GROUP_PAD * 2;
+        ts.forEach((t, ti) => {
+          // border, aggregation, leaf, ToR from left to right, each by name
+          const ds = rows.get(t)!.sort((a, b) => roleRank(roleOf(a)) - roleRank(roleOf(b)) || a.name.localeCompare(b.name));
+          let cx = x + GROUP_PAD + (gw - GROUP_PAD * 2 - rowW[ti]) / 2;
+          for (const d of ds) {
+            pos.set(d.id, { x: cx, y: tierY(t), w: boxW(d), h: boxH(d) });
+            devGroup.set(d.id, gi);
+            cx += boxW(d) + 30;
+          }
+        });
+        const top = tierY(ts[0]) - 40;
+        const last = ts[ts.length - 1];
+        const bottom = (hostsHere.length ? tierY(4) + (hostRows(ids) - 1) * (BOX_H + WRAP_GAP) + BOX_H : tierY(last) + tierHs.get(last)!) + 30;
+        groupBox.push({ name: gn, x, y: top, w: gw, h: bottom - top });
+        x += gw + COL_GAP;
+        placeBetween(gi);
+      });
+      // hosts in the host tier, under the leaves they hang off, side by side
+      // when several share them, in rows of COLS
+      for (const [k, items] of hostItems) {
+        const es = under.get(k)!;
+        const cx = centre(k.split(","));
+        if (Number.isNaN(cx) || es.every((e) => hiddenIn.has(e.id))) continue;
+        const w = 130, gap = 16, cols = Math.min(items.length, COLS), span = cols * w + (cols - 1) * gap;
+        items.forEach((it, i) => {
+          const p = { x: cx - span / 2 + (i % COLS) * (w + gap), y: tierY(4) + Math.floor(i / COLS) * (BOX_H + WRAP_GAP), w, h: BOX_H };
+          pos.set(it.id, p);
+          hideCrowd(it, p);
+          hostRow.push(p);
+        });
+        for (const r of crowdRun(k)) openRuns.push({ ...r, x: cx - span / 2, y: tierY(4) + Math.ceil(items.length / COLS) * (BOX_H + WRAP_GAP) - WRAP_GAP + 14 });
       }
+      // the first tier: centred over what each box links to
+      for (const e of g.externals) {
+        if (hostOf.has(e.id) || between.has(e.id) || offLayer(e)) continue;
+        const c = centre(peersOf(e.id));
+        const p = { x: (Number.isNaN(c) ? x + 75 : c) - EXT.w / 2, y: tierY(0), w: EXT.w, h: EXT.h };
+        pos.set(e.id, p);
+        tops.push(p);
+      }
+      const superDevs = g.devices.filter((d) => tierOf(d) === 0 && !hiddenIn.has(d.id)).map((d) => pos.get(d.id)!);
+      spread(tops, 30);
+      for (const p of tops) for (const q of superDevs) if (p.x < q.x + q.w + 30 && q.x < p.x + p.w + 30) p.x = q.x + q.w + 30;
+      // each row of hosts on its own: rows don't push each other sideways
+      const byRow = new Map<number, Placed[]>();
+      for (const p of new Set(hostRow)) (byRow.get(p.y) ?? byRow.set(p.y, []).get(p.y)!).push(p);
+      for (const row of byRow.values()) spread(row, 16);
+    } else {
+      // ----- left to right -----
+      const colGap = ipChk.checked ? 300 : 170;
+      const colWs = new Map(tiers.map((t) => [t, t === 4 || t === 0 ? EXT.w : Math.max(EXT.w, ...g.devices.filter((d) => tierOf(d) === t).map(boxW))]));
+      const tierX = (t: number) => { let x = 40; for (const u of tiers) { if (u === t) return x; x += colWs.get(u)! + colGap; } return x; };
+      const GAP = 24, HOSTGAP = 10;
+      let y = 40;
+      const placeBetween = (gi: number) => {
+        const es = (betweenAfter.get(gi) ?? []).sort((a, b) => a.name.localeCompare(b.name));
+        for (const e of es) { pos.set(e.id, { x: tierX(2) + (colWs.get(2)! - EXT.w) / 2, y, w: EXT.w, h: EXT.h }); y += EXT.h + 20; }
+        if (es.length) y += GROUP_GAP;
+      };
+      groupNames.forEach((gn, gi) => {
+        const devs = groups.get(gn)!;
+        const ids = new Set(devs.map((d) => d.id));
+        const hostsHere = [...hostOf].filter(([, ds]) => ds.some((d) => ids.has(d))).map(([e]) => e);
+        const top = y, start = y + (gk ? 40 : 0);
+        const tmin = Math.min(...devs.map(tierOf));
+        if (collapsed.has(gn)) {
+          const box = { x: tierX(tmin), y: start, w: CARD_W, h: BOX_H };
+          pos.set("grp:" + gn, box);
+          for (const d of devs) { pos.set(d.id, box); devGroup.set(d.id, gi); hiddenIn.set(d.id, gn); }
+          for (const e of hostsHere) { pos.set(e, box); hiddenIn.set(e, gn); }
+          groupBox.push({ name: gn, x: box.x - GROUP_PAD, y: top, w: box.w + GROUP_PAD * 2, h: start - top + box.h + GROUP_PAD });
+          y = start + box.h + GROUP_PAD + GROUP_GAP;
+          placeBetween(gi);
+          return;
+        }
+        const cols = new Map<number, TopoDevice[]>();
+        for (const d of devs) { const t = tierOf(d); (cols.get(t) ?? cols.set(t, []).get(t)!).push(d); }
+        const colH = (t: number) => cols.get(t)!.reduce((h, d) => h + boxH(d) + GAP, -GAP);
+        for (const ds of cols.values()) ds.sort((a, b) => roleRank(roleOf(a)) - roleRank(roleOf(b)) || a.name.localeCompare(b.name));
+        const place = (d: TopoDevice, y0: number) => { pos.set(d.id, { x: tierX(tierOf(d)) + (colWs.get(tierOf(d))! - boxW(d)) / 2, y: y0, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); };
+        // Hosts beside the switches they hang off: a block per set of
+        // switches, the blocks top to bottom in the order of their switches.
+        // The switches then line up with their blocks, and the other columns
+        // (spines) with what they link to.
+        const mine = [...hostItems].filter(([k]) => k.split(",").some((d) => ids.has(d)));
+        const hostCol = Math.max(-1, ...mine.flatMap(([k]) => k.split(",").map((id) => devById.get(id)).filter((d): d is TopoDevice => !!d).map(tierOf)));
+        const anchorCol = cols.get(hostCol) ?? [];
+        const rank = new Map(anchorCol.map((d, n) => [d.id, n]));
+        const blocks = mine.map(([k, it]) => ({ k, it, first: Math.min(...k.split(",").map((id) => rank.get(id) ?? 1e9)), h: it.length * (EXT.h + HOSTGAP) - HOSTGAP }))
+          .sort((a, b) => a.first - b.first || a.k.localeCompare(b.k));
+        const blockY = new Map<string, number>();
+        let cur = start;
+        // each block starts where its switch could start, below the one before
+        let swCur = start;
+        for (const b of blocks) {
+          const sws = anchorCol.filter((d) => b.k.split(",").includes(d.id) && !pos.has(d.id));
+          // the block's own switches, stacked, take this much room
+          const swH = sws.reduce((h, d) => h + boxH(d) + GAP, -GAP);
+          const y0 = Math.max(cur, swCur + Math.max(0, (swH - b.h) / 2));
+          blockY.set(b.k, y0);
+          // its switches level with it
+          let sy = Math.max(swCur, y0 + (b.h - swH) / 2);
+          for (const d of sws) { place(d, sy); sy += boxH(d) + GAP; }
+          if (sws.length) swCur = sy;
+          cur = y0 + b.h + 30;
+        }
+        // switches of that column without hosts, below
+        for (const d of anchorCol) if (!pos.has(d.id)) { place(d, swCur); swCur += boxH(d) + GAP; }
+        // the other columns: centred on what they link to, in order
+        for (const [t, ds] of [...cols].sort((a, b) => Math.abs(a[0] - hostCol) - Math.abs(b[0] - hostCol))) {
+          if (t === hostCol && hostCol >= 0) continue;
+          const c = centre(ds.flatMap((d) => peersOf(d.id)).filter((id) => pos.has(id)));
+          let y0 = Number.isNaN(c) ? start : Math.max(start, c - colH(t) / 2);
+          for (const d of ds) { place(d, y0); y0 += boxH(d) + GAP; }
+        }
+        const bottoms = [...devs.map((d) => pos.get(d.id)!.y + boxH(d)), ...blocks.map((b) => blockY.get(b.k)! + b.h)];
+        const gh = Math.max(...bottoms) - start;
+        for (const b of blocks) {
+          const y0 = blockY.get(b.k)!;
+          b.it.forEach((it, n) => {
+            const p = { x: tierX(4), y: y0 + n * (EXT.h + HOSTGAP), w: EXT.w, h: EXT.h };
+            pos.set(it.id, p);
+            hideCrowd(it, p);
+          });
+          for (const r of crowdRun(b.k)) openRuns.push({ ...r, x: tierX(4), y: y0 - 8 });
+        }
+        const right = hostsHere.length ? tierX(4) + EXT.w : Math.max(...devs.map((d) => pos.get(d.id)!.x + boxW(d)));
+        groupBox.push({ name: gn, x: tierX(tmin) - GROUP_PAD, y: top, w: right - tierX(tmin) + GROUP_PAD * 2, h: start - top + gh + GROUP_PAD });
+        y = start + gh + GROUP_PAD + GROUP_GAP;
+        placeBetween(gi);
+      });
+      // the first column: level with what each box links to
+      for (const e of g.externals) {
+        if (hostOf.has(e.id) || between.has(e.id) || offLayer(e)) continue;
+        const c = centre(peersOf(e.id));
+        const p = { x: tierX(0) + (colWs.get(0)! - EXT.w) / 2, y: (Number.isNaN(c) ? y : c) - EXT.h / 2, w: EXT.w, h: EXT.h };
+        pos.set(e.id, p);
+        tops.push(p);
+      }
+      const superDevs = g.devices.filter((d) => tierOf(d) === 0 && !hiddenIn.has(d.id)).map((d) => pos.get(d.id)!);
+      spread(tops, 20);
+      for (const p of tops) for (const q of superDevs) if (p.y < q.y + q.h + 20 && q.y < p.y + p.h + 20) p.y = q.y + q.h + 20;
+      spread(tops, 20);
     }
-    const portPos = new Map<string, { x: number; y: number }>();
+
+    const portPos = new Map<string, PortAt>();
 
     // group frames
     for (const gb of groupBox) {
@@ -623,67 +869,176 @@ export function topologyTab(ctx: TopoContext) {
       }
     }
 
-    // devices
+    // where a port's link leaves: along its side, ordered like what it leads to
+    type Slot = { port?: TopoPort; crowd?: Crowd };
+    const slotAt = (d: TopoDevice, sl: Slot) => {
+      const peer = sl.crowd ? sl.crowd.id : portPeer.get(d.id + "|" + sl.port!.name);
+      const q = peer ? pos.get(peer) : undefined;
+      return q ? (lr ? q.y + q.h / 2 : q.x + q.w / 2) : Infinity;
+    };
+    const order = (d: TopoDevice, list: Slot[]) => list.map((sl, i) => ({ sl, i, at: slotAt(d, sl) })).sort((a, b) => a.at - b.at || a.i - b.i).map((x) => x.sl);
+    const bundleEl = (d: TopoDevice, c: Crowd, x: number, y: number, w: number) => {
+      const mine = d.ports.filter((pt) => bundled.get(d.id + "|" + pt.name) === c);
+      const b = s("g", { class: "topo-port topo-bundle" },
+        s("title", {}, `${mine.length} ports to the ${c.members.length} ${c.mac ? "neighbors LLDP knows only by MAC" : "neighbors"} summed up in one box: ${mine.map((pt) => pt.name).join(", ")}`),
+        s("rect", { x, y, width: w, height: PH, rx: 3 }),
+        s("text", { class: "pname", x: x + w / 2, y: y + PH - 4, "text-anchor": "middle" }, `×${mine.length}`));
+      b.addEventListener("click", clicked(() => { openCrowds.add(c.id); fitted = false; draw(); }));
+      if (pick && mine.some((pt) => pickables.has("p:" + d.id + "|" + pt.name))) { b.classList.add("pickable"); b.setAttribute("data-pick", "c:" + c.id); }
+      return { el: b, ports: mine };
+    };
+
+    // devices: cards with their logical interfaces line by line
     for (const d of g.devices) {
       if (hiddenIn.has(d.id)) continue;
       const p = pos.get(d.id)!;
       const gEl = s("g", { class: "topo-dev" + (isSel("device", d.id) ? " sel" : "") + hlClass("nodes", d.id) + (isNew("dev:" + d.id) ? " chg" : "") + (d.ready === "True" ? "" : " notready") });
       gEl.addEventListener("click", clicked(() => select({ t: "device", id: d.id })));
       const title = s("title", {}, `${d.name}\n${[d.manufacturer, d.model].filter(Boolean).join(" ")} ${d.firmware ?? ""}\nReady: ${d.ready}${d.paused ? " (paused)" : ""}`);
-      const bgw = isBgw(d);
+      const tx = p.x + (lr ? 24 : 12);
       gEl.append(title,
-        s("rect", { class: "topo-box" + (bgw ? " bgw" : ""), x: p.x, y: p.y, width: p.w, height: p.h, rx: 6 }),
-        s("circle", { class: "topo-ready " + (d.ready === "True" ? "ok" : d.ready === "False" ? "err" : "unk"), cx: p.x + 12, cy: p.y + 18, r: 4 }),
-        s("text", { class: "topo-name", x: p.x + 22, y: p.y + 22 }, d.name + (d.paused ? " ⏸" : "")),
-        s("text", { class: "topo-sub", x: p.x + 12, y: p.y + 38 }, [bgw ? "BGW" : label(d, rk), d.model || shortProvider(d.provider ?? "")].filter(Boolean).join(" · ")),
-        s("text", { class: "topo-sub" + (lay === "physical" ? "" : " layer-sub"), x: p.x + 12, y: p.y + 52 }, clip(subLine(d, linkedPorts), Math.floor((p.w - 20) / 6))));
-      // comparison with the device: a summary in the box's corner
+        s("rect", { class: "topo-box" + (isBgw(d) ? " bgw" : ""), x: p.x, y: p.y, width: p.w, height: p.h, rx: 6 }),
+        s("circle", { class: "topo-ready " + (d.ready === "True" ? "ok" : d.ready === "False" ? "err" : "unk"), cx: tx, cy: p.y + 18, r: 4 }),
+        s("text", { class: "topo-name", x: tx + 10, y: p.y + 22 }, d.name + (d.paused ? " ⏸" : "")),
+        s("text", { class: "topo-sub", x: tx, y: p.y + 38 }, subText(d)));
+      const kw = keyW(d);
+      linesOf.get(d.id)!.forEach((l, i) => {
+        const yy = p.y + 56 + i * LINE_H;
+        gEl.append(s("text", { class: "topo-sub" + (lay === "physical" ? "" : " layer-sub"), x: tx, y: yy }, l.k));
+        if (l.v) gEl.append(s("text", { class: "topo-addr", x: tx + (kw + 2) * CH, y: yy }, l.v));
+      });
+      // comparison with the device: a summary in the card's corner
       const cmp = deviceCmp(d);
-      if (comparing.has(d.id)) gEl.append(s("text", { class: "topo-cmp busy", x: p.x + p.w - 8, y: p.y + 18, "text-anchor": "end" }, "comparing…"));
-      else if (cmp) gEl.append(s("text", { class: "topo-cmp" + (cmp.fail ? " fail" : " pass"), x: p.x + p.w - 8, y: p.y + 18, "text-anchor": "end" },
+      const cx = p.x + p.w - (lr ? 20 : 8);
+      if (comparing.has(d.id)) gEl.append(s("text", { class: "topo-cmp busy", x: cx, y: p.y + 18, "text-anchor": "end" }, "comparing…"));
+      else if (cmp) gEl.append(s("text", { class: "topo-cmp" + (cmp.fail ? " fail" : " pass"), x: cx, y: p.y + 18, "text-anchor": "end" },
         s("title", {}, `Compared with the device: ${cmp.pass} in sync, ${cmp.fail} drift, ${cmp.other} other`), cmp.fail ? `✗ ${cmp.fail} drift` : `✓ ${cmp.pass}`));
-      // ports, split by edge
-      const ports = d.ports.filter((pt) => shown(pt, linkedPorts, d));
-      const top = ports.filter((pt) => portEdge.get(d.id + "|" + pt.name) === "top");
-      const bottom = ports.filter((pt) => portEdge.get(d.id + "|" + pt.name) !== "top");
-      for (const [list, edge] of [[top, "top"], [bottom, "bottom"]] as const) {
-        const span = list.length * pw;
-        let px = p.x + (p.w - span) / 2 + (pw - PORT_W) / 2;
-        for (const pt of list) {
-          const py = edge === "top" ? p.y - PH / 2 : p.y + p.h - PH / 2;
-          portPos.set(d.id + "|" + pt.name, { x: px + PORT_W / 2, y: edge === "top" ? py : py + PH });
-          gEl.append(portEl(d, pt, px, py, edge));
-          px += pw;
+      // ports: towards lower tiers on the top (left), the others on the bottom (right)
+      const lo: Slot[] = [], hi: Slot[] = [];
+      for (const pt of portsOf(d)) (towardLower(d, pt.name) ? lo : hi).push({ port: pt });
+      for (const c of bundlesOf(d)) hi.push({ crowd: c });
+      for (const [list, low] of [[order(d, lo), true], [order(d, hi), false]] as const) {
+        if (!lr) {
+          const edge = low ? "top" : "bottom";
+          const span = list.reduce((w, sl) => w + (sl.crowd ? 2 * pw : pw), 0);
+          let px = p.x + (p.w - span) / 2 + (pw - PORT_W) / 2;
+          const py = low ? p.y - PH / 2 : p.y + p.h - PH / 2;
+          const at = (x: number): PortAt => ({ x, y: low ? py : py + PH, dx: 0, dy: low ? -1 : 1 });
+          for (const sl of list) {
+            if (sl.port) {
+              portPos.set(d.id + "|" + sl.port.name, at(px + PORT_W / 2));
+              gEl.append(portEl(d, sl.port, px, py, edge));
+              px += pw;
+            } else {
+              const bw = pw + PORT_W, b = bundleEl(d, sl.crowd!, px, py, bw);
+              gEl.append(b.el);
+              for (const pt of b.ports) portPos.set(d.id + "|" + pt.name, at(px + bw / 2));
+              px += 2 * pw;
+            }
+          }
+        } else {
+          const edge = low ? "left" : "right";
+          let py = p.y + (p.h - list.length * PSTEP) / 2 + (PSTEP - PH) / 2;
+          const px = (low ? p.x : p.x + p.w) - PORT_W / 2;
+          const at = (y: number): PortAt => ({ x: low ? px : px + PORT_W, y, dx: low ? -1 : 1, dy: 0 });
+          for (const sl of list) {
+            if (sl.port) {
+              portPos.set(d.id + "|" + sl.port.name, at(py + PH / 2));
+              gEl.append(portEl(d, sl.port, px, py, edge));
+            } else {
+              const b = bundleEl(d, sl.crowd!, px, py, PORT_W);
+              gEl.append(b.el);
+              for (const pt of b.ports) portPos.set(d.id + "|" + pt.name, at(py + PH / 2));
+            }
+            py += PSTEP;
+          }
         }
       }
+      // picking: the card stays bright around its pickable ports
+      if (pick && gEl.querySelector(".pickable, .picked")) gEl.classList.add("pick-in");
       layer.append(gEl);
     }
 
-    // externals
+    // where a neighbor's links meet it: on the side facing what it links to
+    const centreX = (ids: string[]) => { const ps = ids.map((id) => pos.get(id)).filter((q): q is Placed => !!q); return ps.length ? ps.reduce((s, q) => s + q.x + q.w / 2, 0) / ps.length : 0; };
+    const centreY = (ids: string[]) => { const ps = ids.map((id) => pos.get(id)).filter((q): q is Placed => !!q); return ps.length ? ps.reduce((s, q) => s + q.y + q.h / 2, 0) / ps.length : 0; };
+    const facing = (p: Placed, ids: string[]) => lr ? (centreX(ids) < p.x + p.w / 2 ? -1 : 1) : (centreY(ids) < p.y + p.h / 2 ? -1 : 1);
+    const pinsAt = (p: Placed, side: number, i: number, n: number): PortAt => lr
+      ? { x: side < 0 ? p.x : p.x + p.w, y: p.y + ((i + 0.5) * p.h) / n, dx: side, dy: 0 }
+      : { x: p.x + 12 + ((i + 0.5) * (p.w - 24)) / n, y: side < 0 ? p.y : p.y + p.h, dx: 0, dy: side };
+
+    // neighbors that aren't Devices
     for (const e of g.externals) {
-      if (hiddenIn.has(e.id)) continue;
-      const p = pos.get(e.id)!;
+      if (hiddenIn.has(e.id) || offLayer(e)) continue;
+      const p = pos.get(e.id);
+      if (!p) continue;
       const gEl = s("g", { class: "topo-dev ext" + (isSel("ext", e.id) ? " sel" : "") + hlClass("nodes", e.id) });
       gEl.addEventListener("click", clicked(() => select({ t: "ext", id: e.id })));
       gEl.append(s("title", {}, `${e.name}: not a Device in this cluster${e.chassisId ? "\nchassis " + e.chassisId : ""}`),
-        s("rect", { class: "topo-box ext", x: p.x, y: p.y, width: p.w, height: p.h, rx: 18 }),
-        s("text", { class: "topo-name", x: p.x + 14, y: p.y + 26 }, clip(e.name, 20)),
-        s("text", { class: "topo-sub", x: p.x + 14, y: p.y + 44 }, "not managed"));
-      const peerAbove = hostOf.has(e.id);
-      e.ports.forEach((pt, i) => portPos.set(e.id + "|" + pt, { x: p.x + 20 + (i % 4) * 34, y: peerAbove ? p.y : p.y + p.h }));
+        s("rect", { class: "topo-box ext", x: p.x, y: p.y, width: p.w, height: p.h, rx: lr ? 12 : 18 }),
+        s("text", { class: "topo-name", x: p.x + 14, y: p.y + (lr ? 19 : 26) }, clip(e.name, lr ? 22 : 20)),
+        s("text", { class: "topo-sub", x: p.x + 14, y: p.y + (lr ? 34 : 44) }, "not managed"));
+      markPick(gEl, "h:" + e.id, p.x, p.y);
+      const side = facing(p, peersOf(e.id));
+      e.ports.forEach((pt, i) => portPos.set(e.id + "|" + pt, pinsAt(p, side, Math.min(i, 3), Math.min(e.ports.length, 4))));
       layer.append(gEl);
+    }
+
+    // crowds: one box for many neighbors; their links meet along its near side
+    for (const c of crowds) {
+      if (!c.members.some((e) => hiddenIn.get(e.id) === c.id)) continue; // in a collapsed group
+      const p = pos.get(c.id)!;
+      const on = c.key.split(",").map((id) => devById.get(id)?.name ?? id).join(", ");
+      const what = c.mac ? "neighbors LLDP knows only by MAC address" : "neighbors";
+      const gEl = s("g", { class: "topo-dev ext crowd" + (c.members.some((e) => hl?.nodes.has(e.id)) ? " hl" : "") });
+      gEl.append(s("title", {}, `${c.members.length} ${what} on ${on}:\n${c.members.slice(0, 40).map((e) => e.name).join(", ")}${c.members.length > 40 ? ", …" : ""}\nClick to show each one`),
+        s("rect", { class: "topo-box ext", x: p.x, y: p.y, width: p.w, height: p.h, rx: lr ? 12 : 18 }),
+        s("text", { class: "topo-name", x: p.x + 14, y: p.y + (lr ? 19 : 26) }, `▸ ${c.members.length} ${c.mac ? "MAC only" : "neighbors"}`),
+        s("text", { class: "topo-sub", x: p.x + 14, y: p.y + (lr ? 34 : 44) }, "click to show them"));
+      gEl.addEventListener("click", clicked(() => { openCrowds.add(c.id); fitted = false; draw(); }));
+      // picking: a crowd with hosts to pick pulses; a click shows them
+      if (pick && c.members.some((m) => pickables.has("h:" + m.id))) { gEl.classList.add("pickable"); gEl.setAttribute("data-pick", "c:" + c.id); }
+      layer.append(gEl);
+      const n = c.members.length;
+      c.members.forEach((e, i) => { for (const pt of e.ports) portPos.set(e.id + "|" + pt, pinsAt(p, -1, i, n)); });
+    }
+    for (const r of openRuns) {
+      const t = s("text", { class: "topo-group-label toggle", x: r.x, y: r.y }, s("title", {}, "Sum these up in one box again"), `▾ ${r.n} ${r.id.endsWith(":mac") ? "MAC only" : "neighbors"}: show as one box`);
+      t.addEventListener("click", clicked(() => { openCrowds.delete(r.id); fitted = false; draw(); }));
+      layer.append(t);
     }
 
     // links, under the devices; faint under the routing and overlay layers
     const linkLayer = s("g", { class: "topo-links" + (lay === "physical" ? "" : " faint") });
     const linkPath = new Map<string, string>();
+    // links into a summed-up crowd: one line per switch, in its most common state
+    const bundleLinks = new Map<string, TopoLink[]>();
+    for (const l of g.links) {
+      const c = crowdOfMember.get(l.a.node) ?? crowdOfMember.get(l.b.node);
+      const dev = crowdOfMember.has(l.a.node) ? l.b.node : l.a.node;
+      if (c && hiddenIn.get(c.members[0].id) === c.id) (bundleLinks.get(dev + "|" + c.id) ?? bundleLinks.set(dev + "|" + c.id, []).get(dev + "|" + c.id)!).push(l);
+    }
+    for (const [k, ls] of bundleLinks) {
+      const [dev, cid] = [k.slice(0, k.indexOf("|")), k.slice(k.indexOf("|") + 1)];
+      const first = ls[0];
+      const devEnd = crowdOfMember.has(first.a.node) ? first.b : first.a;
+      const a = endPoint(devEnd, pos, portPos), cp = pos.get(cid);
+      if (!a || !cp) continue;
+      const d = curve(a, pinsAt(cp, -1, 0, 1));
+      const count = new Map<string, number>();
+      for (const l of ls) count.set(l.state, (count.get(l.state) ?? 0) + 1);
+      const main = [...count].sort((x, y) => y[1] - x[1])[0][0];
+      const gEl = s("g", { class: "topo-link bundle lk-" + main });
+      gEl.append(s("title", {}, `${ls.length} links from ${nodeName(dev)}: ${[...count].map(([st, n]) => `${n} ${st}`).join(", ")}\nClick the box to show each one`),
+        s("path", { class: "hit", d }), s("path", { class: "line", d }));
+      linkLayer.append(gEl);
+    }
     for (const l of g.links) {
       if (inside(l.a.node, l.b.node)) continue;
+      if (bundled.has(l.a.node + "|" + l.a.port) && hiddenIn.has(l.b.node) || bundled.has(l.b.node + "|" + l.b.port) && hiddenIn.has(l.a.node)) continue;
       const a = endPoint(l.a, pos, portPos), b = endPoint(l.b, pos, portPos);
       if (!a || !b) continue;
-      const dy = Math.max(40, Math.abs(b.y - a.y) / 2);
-      const ay = a.top ? -1 : 1, by = b.top ? -1 : 1;
-      const d = `M${a.x},${a.y} C${a.x},${a.y + ay * dy} ${b.x},${b.y + by * dy} ${b.x},${b.y}`;
+      const d = curve(a, b);
       linkPath.set(l.id, d);
       const gEl = s("g", { class: "topo-link lk-" + l.state + (isSel("link", l.id) ? " sel" : "") + hlClass("links", l.id) + (isNew("link:" + l.id) ? " chg" : "") });
       gEl.addEventListener("click", clicked(() => select({ t: "link", id: l.id })));
@@ -698,6 +1053,22 @@ export function topologyTab(ctx: TopoContext) {
     if (trace) drawTrace(g, linkPath, over);
     layer.prepend(linkLayer, over);
     if (!fitted) fit();
+  }
+
+  // a link's curve: it leaves each end straight out of its side
+  function curve(a: PortAt, b: PortAt) {
+    const k = Math.max(40, (lrNow ? Math.abs(b.x - a.x) : Math.abs(b.y - a.y)) / 2);
+    return `M${a.x},${a.y} C${a.x + a.dx * k},${a.y + a.dy * k} ${b.x + b.dx * k},${b.y + b.dy * k} ${b.x},${b.y}`;
+  }
+
+  // the lines inside a device card: in the physical layer its logical
+  // interfaces, one per line (name, address); in the other layers what the
+  // layer is about
+  function cardLines(d: TopoDevice, linked: Set<string>): { k: string; v: string }[] {
+    if (layer_() !== "physical") { const t = subLine(d, linked); return t ? [{ k: t, v: "" }] : []; }
+    const ls = d.logical.map((l) => ({ k: l.name, v: [...(l.iface?.ipv4 ?? []), ...(l.iface?.ipv6 ?? [])][0] ?? "" }));
+    const hidden = hiddenPorts(d, linked);
+    return hidden ? [...ls, { k: hidden, v: "" }] : ls;
   }
 
   // the third line of a device box: what the layer is about
@@ -722,7 +1093,10 @@ export function topologyTab(ctx: TopoContext) {
 
   // arcs between device boxes: each end gets its own slot along the box edge,
   // so several sessions from one device don't start at one point
-  function arcs<T extends { id: string; a: string; b: string }>(items: T[], pos: Map<string, Placed>) {
+  function arcs<T extends { id: string; a: string; b: string }>(items: T[], placed: Map<string, Placed>) {
+    // worked out top down; left to right is the same with x and y swapped
+    const pos = new Map([...placed].map(([k, p]) => [k, lrNow ? { x: p.y, y: p.x, w: p.h, h: p.w } : p]));
+    const P = (x: number, y: number) => (lrNow ? `${y},${x}` : `${x},${y}`);
     const ends = new Map<string, { key: string; other: number }[]>();
     for (const it of items) {
       const pa = pos.get(it.a), pb = pos.get(it.b);
@@ -740,14 +1114,19 @@ export function topologyTab(ctx: TopoContext) {
       const pa = pos.get(it.a), pb = pos.get(it.b);
       if (!pa || !pb) continue;
       const xa = slot(it.a, it.id), xb = slot(it.b, it.id);
-      if (Math.abs(pa.y - pb.y) < 1) {
-        // same row: over the top
-        const lift = 70 + Math.abs(xa - xb) * 0.15;
-        out.set(it.id, `M${xa},${pa.y} C${xa},${pa.y - lift} ${xb},${pb.y - lift} ${xb},${pb.y}`);
+      if (pa.y < pb.y + pb.h && pb.y < pa.y + pa.h) {
+        // same row (left to right: column; cards there are centred, so of
+        // different widths they start at different places): around the
+        // outside, past the nearer edge of both, never through the cards
+        // between them. Left to right, a long one stays in the gap before
+        // the next column.
+        const lift = Math.min(lrNow ? 150 : Infinity, 70 + Math.abs(xa - xb) * 0.15);
+        const top = Math.min(pa.y, pb.y) - lift;
+        out.set(it.id, `M${P(xa, pa.y)} C${P(xa, top)} ${P(xb, top)} ${P(xb, pb.y)}`);
       } else {
         const [hi, lo, xh, xl] = pa.y < pb.y ? [pa, pb, xa, xb] : [pb, pa, xb, xa];
         const y1 = hi.y + hi.h, y2 = lo.y, dy = (y2 - y1) / 2;
-        out.set(it.id, `M${xh},${y1} C${xh},${y1 + dy} ${xl},${y2 - dy} ${xl},${y2}`);
+        out.set(it.id, `M${P(xh, y1)} C${P(xh, y1 + dy)} ${P(xl, y2 - dy)} ${P(xl, y2)}`);
       }
     }
     return out;
@@ -802,7 +1181,7 @@ export function topologyTab(ctx: TopoContext) {
     return n ? `+${n} unused ports` : "";
   }
 
-  function portEl(d: TopoDevice, p: TopoPort, x: number, y: number, edge: "top" | "bottom") {
+  function portEl(d: TopoDevice, p: TopoPort, x: number, y: number, edge: "top" | "bottom" | "left" | "right") {
     const f = p.iface;
     const st = !f ? "free" : f.adminState === "Down" ? "admin" : f.operational === "True" ? "up" : f.operational === "False" ? "down" : "warn";
     const key = `port:${d.id}|${p.name}`;
@@ -815,7 +1194,13 @@ export function topologyTab(ctx: TopoContext) {
     gEl.append(s("title", {}, portTitle(p)),
       s("rect", { x, y, width: PORT_W, height: PH, rx: 3 }),
       s("text", { class: "pname", x: x + PORT_W / 2, y: y + PH - 4.5, "text-anchor": "middle" }, clip(short, 6)));
-    if (ip) gEl.append(s("text", { class: "topo-ip", x: x + PORT_W / 2, y: y + (edge === "top" ? -5 : PH + 11), "text-anchor": "middle" }, ip));
+    if (ip) {
+      const at = edge === "top" ? { x: x + PORT_W / 2, y: y - 5, a: "middle" } : edge === "bottom" ? { x: x + PORT_W / 2, y: y + PH + 11, a: "middle" }
+        // on the sides: just above the line leaving the port, so it doesn't run through the address
+        : edge === "left" ? { x: x - 4, y: y + PH / 2 - 3, a: "end" } : { x: x + PORT_W + 4, y: y + PH / 2 - 3, a: "start" };
+      gEl.append(s("text", { class: "topo-ip", x: at.x, y: at.y, "text-anchor": at.a }, ip));
+    }
+    markPick(gEl, "p:" + d.id + "|" + p.name, x, y);
     return gEl;
   }
 
@@ -826,12 +1211,13 @@ export function topologyTab(ctx: TopoContext) {
       ...(f.ipv4 ?? []), f.ready !== "True" && f.reason ? `not ready: ${f.reason}` : ""].filter(Boolean).join("\n");
   }
 
-  function endPoint(e: { node: string; port: string }, pos: Map<string, Placed>, portPos: Map<string, { x: number; y: number }>) {
+  function endPoint(e: { node: string; port: string }, pos: Map<string, Placed>, portPos: Map<string, PortAt>): PortAt | null {
     const pp = portPos.get(e.node + "|" + e.port);
     const box = pos.get(e.node);
     if (!box) return null;
-    if (pp) return { x: pp.x, y: pp.y, top: pp.y <= box.y };
-    return { x: box.x + box.w / 2, y: box.y + box.h, top: false };
+    if (pp) return pp;
+    // a node in a collapsed group: its box's far side
+    return lrNow ? { x: box.x + box.w, y: box.y + box.h / 2, dx: 1, dy: 0 } : { x: box.x + box.w / 2, y: box.y + box.h, dx: 0, dy: 1 };
   }
 
   function fit() {
@@ -839,8 +1225,12 @@ export function topologyTab(ctx: TopoContext) {
     const bb = layer.getBBox();
     const r = svg.getBoundingClientRect();
     if (!bb.width || !r.width) return;
-    const k = Math.min(1.2, Math.max(0.15, Math.min((r.width - 40) / bb.width, (r.height - 40) / bb.height)));
-    view = { k, x: (r.width - bb.width * k) / 2 - bb.x * k, y: (r.height - bb.height * k) / 2 - bb.y * k };
+    const kw = (r.width - 40) / bb.width, kh = (r.height - 40) / bb.height;
+    // left to right: as wide as the view, from the top (a tall drawing is
+    // dragged up and down); top down: all of it
+    const k = Math.min(1.2, Math.max(0.15, lrNow ? kw : Math.min(kw, kh)));
+    const tall = bb.height * k > r.height - 40;
+    view = { k, x: (r.width - bb.width * k) / 2 - bb.x * k, y: tall ? 20 - bb.y * k : (r.height - bb.height * k) / 2 - bb.y * k };
     applyView();
     fitted = true;
   }
@@ -1364,17 +1754,100 @@ export function topologyTab(ctx: TopoContext) {
 
   // every place a frame can start or end: each port carrying a VNI, named by
   // the host behind it when there is one
-  interface TraceEndOpt { key: string; vni: number; end: TraceEnd; label: string }
+  interface TraceEndOpt { key: string; vni: number; end: TraceEnd; label: string; host?: string }
   function traceEndOpts(): TraceEndOpt[] {
     if (!graph) return [];
     const out: TraceEndOpt[] = [];
     for (const sg of graph.segments) for (const m of sg.members) for (const port of m.ports ?? []) {
       const host = linksOf(m.device, port).map((l) => (l.a.node === m.device ? l.b : l.a)).find((e) => e.node.startsWith("ext:"));
       const where = `${nodeName(m.device)} ${port}`;
-      out.push({ key: `${sg.vni}|${m.device}|${port}`, vni: sg.vni, end: { node: m.device, port },
+      out.push({ key: `${sg.vni}|${m.device}|${port}`, vni: sg.vni, end: { node: m.device, port }, host: host?.node,
         label: (host ? `${nodeName(host.node)} (${where})` : where) + (graph.segments.length > 1 ? ` · VNI ${sg.vni}` : "") });
     }
     return out.sort((a, b) => a.label.localeCompare(b.label));
+  }
+
+  // ----- picking the ends on the drawing -----
+  // while picking: where the frame starts, once clicked
+  let pick: { from?: TraceEndOpt } | null = null;
+  // what can be clicked: "p:device|port" (a port carrying a VNI) or "h:ext:…"
+  // (the host behind one), with the ends each stands for; after the start,
+  // only the ends on its VNI
+  let pickables = new Map<string, TraceEndOpt[]>();
+  function pickTargets(): Map<string, TraceEndOpt[]> {
+    const m = new Map<string, TraceEndOpt[]>();
+    if (!pick) return m;
+    const f = pick.from;
+    for (const o of traceEndOpts()) {
+      if (f && (o.vni !== f.vni || o.key === f.key)) continue;
+      for (const k of ["p:" + o.end.node + "|" + o.end.port, ...(o.host ? ["h:" + o.host] : [])]) (m.get(k) ?? m.set(k, []).get(k)!).push(o);
+    }
+    return m;
+  }
+  // the clicked start: its port, and its host
+  const isStart = (k: string) => !!pick?.from && (k === "p:" + pick.from.end.node + "|" + pick.from.end.port || (!!pick.from.host && k === "h:" + pick.from.host));
+  // markPick makes a host or port clickable while picking (pulsing), or marks
+  // it as the start (A); x, y: its corner, where the mark goes
+  function markPick(gEl: SVGElement, k: string, x: number, y: number) {
+    if (!pick) return;
+    const os = pickables.get(k);
+    const start = isStart(k);
+    if (!os && !start) return;
+    gEl.classList.add(start ? "picked" : "pickable");
+    gEl.setAttribute("data-pick", k);
+    const t = gEl.querySelector("title");
+    if (t) t.textContent = start ? `${pick.from!.label}\nWhere the frame starts: click to pick another start`
+      : `${os!.map((o) => o.label).join("\n")}\nClick: ${pick.from ? "the frame goes here" : "the frame starts here"}`;
+    if (start) gEl.append(s("g", { class: "pick-badge" }, s("circle", { cx: x, cy: y, r: 8 }), s("text", { x, y: y + 3.5, "text-anchor": "middle" }, "A")));
+  }
+  function startPicking(from?: TraceEndOpt) {
+    pick = { from };
+    if (from) { traceFrom.value = from.key; fillTraceTo(); }
+    showPick();
+    draw();
+  }
+  function stopPicking() {
+    pick = null;
+    showPick();
+    draw();
+  }
+  // the hint in the trace bar, and the pick button's state
+  function showPick() {
+    pickMenuEl.hidden = true;
+    pickBtn.classList.toggle("on", !!pick);
+    if (!pick) { pickHintEl.textContent = ""; return; }
+    const f = pick.from;
+    pickHintEl.textContent = !f ? "Click where the frame starts: a pulsing host or port (Esc to stop)"
+      : pickables.size || pickTargets().size ? `From ${f.label}: click where it goes`
+      : `From ${f.label}: no other port carries VNI ${f.vni}`;
+  }
+  function pickAt(k: string, ev: MouseEvent) {
+    if (!pick) return;
+    if (isStart(k)) { pick.from = undefined; showPick(); draw(); return; }
+    const os = pickables.get(k) ?? [];
+    if (os.length === 1) pickEnd(os[0]);
+    else if (os.length > 1) pickMenu(os, ev);
+  }
+  // pickEnd takes the start, or the destination and traces
+  function pickEnd(o: TraceEndOpt) {
+    if (!pick) return;
+    if (!pick.from) { startPicking(o); return; }
+    const f = pick.from;
+    fillTraceTo();
+    traceTo.value = o.key;
+    pick = null;
+    showPick();
+    runTrace(f.vni, f.end, o.end);
+  }
+  // a host on several ports or VNIs: which one, in a menu where it was clicked
+  function pickMenu(os: TraceEndOpt[], ev: MouseEvent) {
+    const stage = pickMenuEl.parentElement!.getBoundingClientRect();
+    clear(pickMenuEl);
+    pickMenuEl.append(h("div", { class: "muted small" }, pick?.from ? "The frame goes to:" : "The frame starts at:"),
+      ...os.map((o) => h("button", { class: "small", onclick: () => { pickMenuEl.hidden = true; pickEnd(o); } }, o.label)));
+    pickMenuEl.style.left = `${Math.min(ev.clientX - stage.left + 8, stage.width - 260)}px`;
+    pickMenuEl.style.top = `${ev.clientY - stage.top + 8}px`;
+    pickMenuEl.hidden = false;
   }
   const endOf = (key: string) => traceEndOpts().find((o) => o.key === key);
   function fillTraceTo() {
@@ -1389,10 +1862,12 @@ export function topologyTab(ctx: TopoContext) {
     if (!opts.length) { toast("No port carries a VNI's VLAN: there is nothing to trace (the overlay needs VLANs mapped to VNIs and host ports carrying them)", "err"); return; }
     clear(traceFrom);
     for (const o of opts) traceFrom.append(h("option", { value: o.key }, o.label));
-    const pick = from ? opts.find((o) => o.end.node === from.node && o.end.port === from.port) : undefined;
-    if (pick) traceFrom.value = pick.key;
+    const start = from ? opts.find((o) => o.end.node === from.node && o.end.port === from.port) : undefined;
+    if (start) traceFrom.value = start.key;
     fillTraceTo();
     traceBar.hidden = false;
+    // and on the drawing: what can be picked pulses (from a port: where it goes)
+    startPicking(start);
   }
 
   async function runTrace(vni: number, from: TraceEnd, to: TraceEnd) {
@@ -1492,7 +1967,7 @@ export function topologyTab(ctx: TopoContext) {
       t.blocked ? h("p", { class: "small err" }, t.blocked) : null,
       ...(t.notes ?? []).map((n) => h("p", { class: "muted small" }, n)),
       t.paths.length > 1 ? h("div", { class: "row topo-controls" }, ...t.paths.map((_, i) => h("button", { class: "small" + (i === traceBranch ? " primary" : ""),
-        onclick: () => { traceBranch = i; draw(); renderSide(); } }, h("span", { class: "swatch", style: `background:${TRACE_COLORS[i % TRACE_COLORS.length]}` }),
+        onclick: () => { traceBranch = i; draw(); renderSide(); } }, h("span", { class: `swatch tc${i % TRACE_COLORS}` }),
         ` Path ${i + 1}: via ${t.paths[i].filter((x) => x.role === "spine (transit)" || x.role === "border gateway" || x.role.startsWith("DCI")).map((x) => nodeName(x.node)).join(", ") || "direct"}`))) : null,
       ...p.map((hop, i) => h("div", { class: "trace-hop" + (hop.wrap ? " wrap-" + hop.wrap : "") },
         h("div", { class: "trace-hop-head" }, h("span", { class: "trace-n" }, String(i + 1)), " ", hop.node.startsWith("ext:") ? nodeName(hop.node) : goNode(hop.node),
@@ -1512,7 +1987,8 @@ export function topologyTab(ctx: TopoContext) {
   // the trace on the drawing: the chosen path in bold with a dot running along it
   // the trace on the drawing: every equal-cost path in its own colour with a
   // dot running along it; the chosen one bold, on top
-  const TRACE_COLORS = ["#e0a400", "#3b7dd8", "#8e5bd0", "#2f9e6e", "#c0612b", "#d9534f"];
+  // how many path colours there are (tc0 … tc5 in style.css)
+  const TRACE_COLORS = 6;
   function drawTrace(g: TopoGraph, linkPath: Map<string, string>, into: SVGGElement) {
     const t = trace;
     if (!t || !t.paths.length) return;
@@ -1535,13 +2011,14 @@ export function topologyTab(ctx: TopoContext) {
       }
       const d = segs.filter(Boolean).map((x, j) => (j === 0 ? x : x.replace(/^M/, "L"))).join(" ");
       if (!d) continue;
-      const color = TRACE_COLORS[i % TRACE_COLORS.length];
+      // its colour: a class (the CSP allows no inline styles)
+      const color = ` tc${i % TRACE_COLORS}`;
       const chosen = i === traceBranch;
-      const el = s("path", { class: "trace-path" + (chosen ? " sel" : ""), d, style: `stroke:${color}` },
+      const el = s("path", { class: "trace-path" + color + (chosen ? " sel" : ""), d },
         s("title", {}, `Path ${i + 1}: via ${t.paths[i].filter((x) => x.role === "spine (transit)" || x.role === "border gateway").map((x) => nodeName(x.node)).join(", ") || "direct"}`));
       el.addEventListener("click", clicked(() => { traceBranch = i; draw(); renderSide(); }));
       into.append(el);
-      const dot = s("circle", { class: "trace-dot", r: chosen ? 6 : 4.5, style: `fill:${color}` });
+      const dot = s("circle", { class: "trace-dot" + color, r: chosen ? 6 : 4.5 });
       dot.append(s("animateMotion", { dur: `${Math.max(2, segs.length * 0.8)}s`, repeatCount: "indefinite", path: d, begin: `${i * 0.35}s` }));
       into.append(dot);
     }
@@ -1846,9 +2323,10 @@ export function topologyTab(ctx: TopoContext) {
     // saved view, and load it when shown
     profileChanged() {
       graph = null; context = ""; sel = { t: "cluster" }; fingerprints = null; revision = ""; revNs = "";
-      changed = new Map(); recent.length = 0; trace = null; fitted = false;
+      changed = new Map(); recent.length = 0; trace = null; pick = null; showPick(); fitted = false; openCrowds = new Set();
       groupKey.value = store.get("groupKey", ""); roleKey.value = store.get("roleKey", ROLE_KEY); bgwKey.value = store.get("bgwKey", "");
       layerSel.value = storedLayer();
+      dirSel.value = store.get("dir", "lr");
       namespaces.clear();
       const ns = store.get("ns", "");
       if (ns) namespaces.add(ns);

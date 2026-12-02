@@ -12,7 +12,7 @@ export function setCurrentProfile(p: string) { current = p; }
 export const scoped = (k: string) => (current ? `${current}/${k}` : k);
 
 // The keys kept per profile, without their "canopy." prefix.
-export const SCOPED_TOPO = ["ns", "groupKey", "roleKey", "bgwKey", "layer", "vni", "collapsed"];
+export const SCOPED_TOPO = ["ns", "groupKey", "roleKey", "bgwKey", "layer", "vni", "collapsed", "dir"];
 export const SCOPED_MAIN = ["cluster.selected", "cluster.collapsed"];
 
 function ls(): Storage | null { try { return localStorage; } catch { return null; } }
