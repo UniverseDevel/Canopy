@@ -733,3 +733,5 @@ tr.muted td { color: var(--muted); }
 .trace-path { pointer-events: stroke; cursor: pointer; opacity: .35; stroke-width: 5; }
 .trace-path.sel { opacity: .8; stroke-width: 7; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; }
+.topo-tracebar[hidden] { display: none; }
+.cluster-tools[hidden] { display: none; }
