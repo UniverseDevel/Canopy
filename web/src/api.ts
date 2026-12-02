@@ -256,10 +256,11 @@ export interface ObjRef { group: string; kind: string; namespace: string; name: 
 export interface EditResult { dryRun: boolean; resourceVersion?: string; spec?: Record<string, unknown>; specYaml?: string; changes: { path: string; old?: string; new?: string }[] }
 
 export const opApi = {
-  topology: (options: OpOptions, namespace = "") =>
-    call<{ context: string; graph: TopoGraph; time: string }>("POST", "/api/operator/topology", { options, namespace }),
-  trace: (options: OpOptions, vni: number, from: TraceEnd, to: TraceEnd) =>
-    call<{ trace: TraceResult; time: string }>("POST", "/api/operator/trace", { options, vni, from, to }),
+  // since: the revision the caller has; unchanged comes back without a graph
+  topology: (options: OpOptions, namespace = "", since = "") =>
+    call<{ context: string; graph?: TopoGraph; unchanged?: boolean; revision: string; time: string }>("POST", "/api/operator/topology", { options, namespace, since }),
+  trace: (options: OpOptions, vni: number, from: TraceEnd, to: TraceEnd, namespace = "") =>
+    call<{ trace: TraceResult; time: string }>("POST", "/api/operator/trace", { options, namespace, vni, from, to }),
   objGet: (options: OpOptions, ref: ObjRef) =>
     call<{ spec: string; resourceVersion: string }>("POST", "/api/operator/object/get", { options, ref }),
   objUpdate: (options: OpOptions, ref: ObjRef, resourceVersion: string, spec: string, dryRun: boolean) =>

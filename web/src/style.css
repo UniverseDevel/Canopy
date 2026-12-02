@@ -735,3 +735,7 @@ tr.muted td { color: var(--muted); }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; }
 .topo-tracebar[hidden] { display: none; }
 .cluster-tools[hidden] { display: none; }
+.layer-tag { background: var(--panel); color: var(--muted); border: 1px solid var(--line); }
+.topo-group-label.toggle { cursor: pointer; }
+.topo-group-label.toggle:hover { fill: var(--accent); }
+.topo-gnode .topo-box { stroke-dasharray: 6 3; stroke-width: 1.5; }

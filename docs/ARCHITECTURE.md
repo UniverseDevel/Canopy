@@ -503,6 +503,12 @@ Canopy features:
   affect.
 - **Proxy insertion:** temporarily rewrite `spec.endpoint.address` to the proxy,
   and restore it afterwards, with a clear banner while active.
+- **Watch cache** (`internal/k8s/watch.go`): the first Topology read lists every operator
+    kind (finding the ones RBAC hides) and starts an informer per kind; later reads
+    come from the caches, with a revision that changes on every add, update or
+    delete, so a refresh with nothing new returns "unchanged" without rebuilding the
+    graph. One cache per namespace (or all); stopped after 5 minutes without a
+    reader, and when the client is replaced.
 - **Topology** (`internal/topology`): every object of every operator API group (core,
   `nx.cisco.…`, `evpn.…`, `overlay.…`, `pool.…`) turned into one graph, read-only:
   - Devices with their ports (`status.ports`) and logical interfaces; each port joined
@@ -661,9 +667,11 @@ NX-OS native `System/...`). Fixtures must use the same path style as the provide
   - Topology tab: the cluster drawn as Devices, ports and links, grouped and
     ranked by Device labels the user picks (site or AZ, role, border gateway);
     clicking anything shows the objects behind it. It reloads every 10 seconds and
-    highlights what changed. A layer picker draws the physical links, the routing
-    layer (BGP sessions, OSPF adjacencies) or the overlay layer (VTEPs, VXLAN
-    tunnels, the ports carrying a VNI).
+    highlights what changed. A layer picker draws the physical links, the underlay
+    (OSPF/IS-IS adjacencies, PIM, BGP for IP unicast: the routed fabric VXLAN
+    crosses) or the overlay (EVPN sessions, VTEPs, VXLAN tunnels, the ports carrying
+    a VNI). Groups collapse into one box each (a large fabric drawn an AZ at a
+    time), and a namespace filter reads one namespace only.
   - The two links between them are explicit: *Browse in Devices* opens a cluster
     Device's connection in the Devices workspace (tagged "cluster" while
     connected), and fixtures are built from snapshots taken there.

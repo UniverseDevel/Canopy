@@ -213,6 +213,7 @@ type builder struct {
 	links   map[string]*Link
 	ifaces  map[string]*ifaceAt // Interface resource ID -> where it sits
 	lldpOn  map[string]bool     // Device ID -> evidently runs LLDP (lldpDevice)
+	extSeen map[string]bool     // external node -> LLDP saw it on some link
 	// layers
 	addrs    map[netip.Addr]*addrAt // interface address -> where it is
 	sessions map[string]*Session
@@ -506,6 +507,17 @@ func (b *builder) linksFromObjects() {
 			l.addSource(src)
 		}
 	}
+	// unmanaged neighbors LLDP has seen on some link: they run LLDP
+	b.extSeen = map[string]bool{}
+	for _, l := range b.links {
+		if l.Observed {
+			for _, e := range []Endpoint{l.A, l.B} {
+				if strings.HasPrefix(e.Node, "ext:") {
+					b.extSeen[e.Node] = true
+				}
+			}
+		}
+	}
 	for _, l := range b.links {
 		b.judge(l)
 	}
@@ -597,7 +609,13 @@ func (b *builder) judge(l *Link) {
 		}
 	case l.Intended:
 		l.State = LinkMissing
-		if !b.lldpKnown(l.A) && !b.lldpKnown(l.B) {
+		if ext := b.silentExternal(l); ext != "" {
+			// a host without an LLDP agent: its silence proves nothing
+			l.State = LinkUnknown
+			if l.Detail == "" {
+				l.Detail = nodeShort(ext) + " isn't managed and LLDP has never seen it on any link (no LLDP agent?), so the link can't be checked"
+			}
+		} else if !b.lldpKnown(l.A) && !b.lldpKnown(l.B) {
 			l.State = LinkUnknown
 			if l.Detail == "" {
 				l.Detail = "no LLDP data: the operator doesn't report neighbors for these ports"
@@ -608,6 +626,17 @@ func (b *builder) judge(l *Link) {
 	default:
 		l.State = LinkUnexpected
 	}
+}
+
+// silentExternal is the unmanaged end of a link when LLDP has never seen
+// that neighbor anywhere.
+func (b *builder) silentExternal(l *Link) string {
+	for _, e := range []Endpoint{l.A, l.B} {
+		if strings.HasPrefix(e.Node, "ext:") && !b.extSeen[e.Node] {
+			return e.Node
+		}
+	}
+	return ""
 }
 
 // lldpKnown reports whether an empty neighbor list on a port means something:

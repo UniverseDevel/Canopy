@@ -25,11 +25,12 @@ func (s *Server) opTrace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err, 0)
 		return
 	}
-	objs, kinds, _, err := cl.AllObjects(r.Context(), req.Namespace)
+	wt, err := cl.WatchObjects(r.Context(), req.Namespace)
 	if err != nil {
 		writeErr(w, err, 0)
 		return
 	}
+	objs, kinds, _ := wt.Objects()
 	g := topology.Build(objs, kinds)
 	writeJSON(w, map[string]any{"trace": g.TraceFrame(req.VNI, req.From, req.To), "time": time.Now().UTC()})
 }

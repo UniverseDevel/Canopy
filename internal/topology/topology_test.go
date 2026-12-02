@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/UniverseDevel/Canopy/internal/k8s"
@@ -251,5 +252,28 @@ func TestEveryKindHasACategory(t *testing.T) {
 				t.Errorf("%s %s has no category", g, k)
 			}
 		}
+	}
+}
+
+func TestSilentNeighborIsUnknown(t *testing.T) {
+	host := iface("leaf01-eth1-10", "leaf01", "eth1/10", "")
+	host.Annotations = map[string]string{NeighborRawAnnotation: "host01::eth1"}
+	dci := iface("leaf01-eth1-3", "leaf01", "eth1/3", "")
+	dci.Annotations = map[string]string{NeighborRawAnnotation: "dci01::e1-1"}
+	dci2 := iface("leaf02-eth1-3", "leaf02", "eth1/3", "", [3]string{"dci01", "e1-2", "Verified"})
+	dci2.Annotations = map[string]string{NeighborRawAnnotation: "dci01::e1-2"}
+	g := Build([]k8s.Object{
+		device("leaf01", "leaf01", "eth1/3", "eth1/10"), device("leaf02", "leaf02", "eth1/3"),
+		// leaf01 runs LLDP: its other port sees a neighbor
+		iface("leaf01-eth1-1", "leaf01", "eth1/1", "", [3]string{"x", "y", ""}),
+		host, dci, dci2,
+	}, nil)
+	// the host never shows up in LLDP: unknown
+	if l := linkOf(t, g, "lab/leaf01", "eth1/10", "ext:host01", "eth1"); l.State != LinkUnknown || !strings.Contains(l.Detail, "no LLDP agent") {
+		t.Errorf("host link = %s %q", l.State, l.Detail)
+	}
+	// the DCI router speaks LLDP (seen on leaf02): its silence on leaf01 counts
+	if l := linkOf(t, g, "lab/leaf01", "eth1/3", "ext:dci01", "e1-1"); l.State != LinkMissing {
+		t.Errorf("dci link = %s %q", l.State, l.Detail)
 	}
 }

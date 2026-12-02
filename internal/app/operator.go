@@ -48,6 +48,9 @@ func (s *Service) Operator(o OperatorOptions) (*k8s.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if op.cl != nil {
+		op.cl.StopWatches() // the old client's caches would never be read again
+	}
 	op.cl, op.key = cl, key
 	return cl, nil
 }

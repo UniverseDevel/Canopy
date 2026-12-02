@@ -52,6 +52,7 @@ type Client struct {
 	// every operator group's kinds (AllKinds), guarded by kindsMu
 	allKinds   []GroupKind
 	allKindsAt time.Time
+	watches    watches // per namespace (WatchObjects)
 }
 
 // Options select the kubeconfig and context.

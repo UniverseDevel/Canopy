@@ -9,6 +9,7 @@ import (
 	"github.com/UniverseDevel/Canopy/internal/apperr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -100,16 +101,7 @@ func (c *Client) AllObjects(ctx context.Context, ns string) (objs []Object, kind
 			return
 		}
 		for j := range l.Items {
-			u := &l.Items[j]
-			o := Object{Group: k.Group, Kind: k.Kind, Namespace: u.GetNamespace(), Name: u.GetName(),
-				Labels: u.GetLabels(), Annotations: u.GetAnnotations(), Generation: u.GetGeneration()}
-			o.Spec, _ = u.Object["spec"].(map[string]any)
-			o.Status, _ = u.Object["status"].(map[string]any)
-			if _, ok := o.Annotations["kubectl.kubernetes.io/last-applied-configuration"]; ok {
-				o.KubectlApplied = true
-				delete(o.Annotations, "kubectl.kubernetes.io/last-applied-configuration")
-			}
-			per[i] = append(per[i], o)
+			per[i] = append(per[i], toObject(k, &l.Items[j]))
 		}
 	})
 	failed := 0
@@ -128,4 +120,24 @@ func (c *Client) AllObjects(ctx context.Context, ns string) (objs []Object, kind
 		return nil, nil, nil, k8sErr(firstErr)
 	}
 	return objs, kinds, skipped, nil
+}
+
+// toObject reduces an object to what a reader needs. Annotations are copied:
+// objects from an informer's cache must not be changed.
+func toObject(k GroupKind, u *unstructured.Unstructured) Object {
+	o := Object{Group: k.Group, Kind: k.Kind, Namespace: u.GetNamespace(), Name: u.GetName(),
+		Labels: u.GetLabels(), Generation: u.GetGeneration()}
+	if a := u.GetAnnotations(); a != nil {
+		o.Annotations = make(map[string]string, len(a))
+		for key, v := range a {
+			if key == "kubectl.kubernetes.io/last-applied-configuration" {
+				o.KubectlApplied = true
+				continue
+			}
+			o.Annotations[key] = v
+		}
+	}
+	o.Spec, _ = u.Object["spec"].(map[string]any)
+	o.Status, _ = u.Object["status"].(map[string]any)
+	return o
 }

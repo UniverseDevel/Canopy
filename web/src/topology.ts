@@ -69,7 +69,11 @@ const TUN_TEXT: Record<string, string> = {
   down: "A VTEP or the VNI config on one end isn't ready.",
 };
 
-type Layer = "physical" | "routing" | "overlay";
+type Layer = "physical" | "underlay" | "overlay";
+// a BGP session carrying EVPN is the overlay's control plane (it tells VTEPs
+// which hosts sit behind which VTEP); OSPF, IS-IS, PIM and BGP carrying only
+// IP unicast make the underlay, the routed fabric the VXLAN packets cross
+const overlaySess = (x: { proto: string; info?: string[] }) => x.proto === "bgp" && !!x.info?.includes("L2VPN EVPN");
 type Sel = { t: "cluster" } | { t: "device"; id: string } | { t: "port"; dev: string; port: string } | { t: "link"; id: string }
   | { t: "ext"; id: string } | { t: "res"; id: string } | { t: "kind"; kind: string }
   | { t: "sess"; id: string } | { t: "seg"; id: string } | { t: "tun"; id: string } | { t: "trace" };
@@ -87,6 +91,7 @@ export function topologyTab(ctx: TopoContext) {
   let context = "";
   let sel: Sel = { t: "cluster" };
   let fingerprints: Map<string, string> | null = null;
+  let revision = "", revNs = ""; // the server's watch revision of the graph shown
   let changed = new Map<string, number>(); // element key -> time it changed
   const recent: { time: Date; text: string; key: string }[] = [];
   let loading = false;
@@ -103,14 +108,26 @@ export function topologyTab(ctx: TopoContext) {
   const ipChk = h("input", { type: "checkbox", checked: store.get("ips", "1") === "1" });
   const liveChk = h("input", { type: "checkbox", checked: store.get("live", "1") === "1" });
   const layerSel = h("select", { title: "What to draw over the devices" },
-    h("option", { value: "physical" }, "Physical"), h("option", { value: "routing" }, "Routing"), h("option", { value: "overlay" }, "Overlay"));
-  layerSel.value = store.get("layer", "physical");
+    h("option", { value: "physical" }, "Physical"), h("option", { value: "underlay" }, "Underlay"), h("option", { value: "overlay" }, "Overlay"));
+  layerSel.value = { routing: "underlay" }[store.get("layer", "physical")] ?? store.get("layer", "physical");
   const vniSel = h("select", { title: "Which overlay segment (VNI) to draw" }, h("option", { value: "" }, "all VNIs"));
   const vniLabel = h("label", { class: "small" }, "VNI ", vniSel);
   const layer_ = () => layerSel.value as Layer;
   layerSel.addEventListener("change", () => { store.set("layer", layerSel.value); draw(); renderSide(); });
   vniSel.addEventListener("change", () => { store.set("vni", vniSel.value); draw(); });
   const status = h("span", { class: "muted small" });
+  // the namespace drawn: one, or all (a big cluster can be read one namespace at a time)
+  const nsSel = h("select", { title: "Namespace to read; all namespaces when empty" }, h("option", { value: "" }, "all namespaces")) as HTMLSelectElement;
+  const namespaces = new Set<string>();
+  const wantNs = store.get("ns", "");
+  if (wantNs) { namespaces.add(wantNs); nsSel.append(h("option", { value: wantNs }, wantNs)); nsSel.value = wantNs; }
+  nsSel.addEventListener("change", () => { store.set("ns", nsSel.value); fingerprints = null; trace = null; fitted = false; load(); });
+  function fillNamespaces() {
+    const cur = nsSel.value;
+    clear(nsSel);
+    nsSel.append(h("option", { value: "" }, "all namespaces"), ...[...namespaces].sort().map((n) => h("option", { value: n }, n)));
+    nsSel.value = cur;
+  }
   // the trace bar: pick where a frame starts and ends, by host or by port
   const traceFrom = h("select", { title: "Where the frame starts: a host, or a port carrying a VNI" }) as HTMLSelectElement;
   const traceTo = h("select", { title: "Where it goes: a host or port on the same VNI" }) as HTMLSelectElement;
@@ -129,8 +146,9 @@ export function topologyTab(ctx: TopoContext) {
 
   const toolbar = h("div", { class: "row topo-toolbar" },
     h("button", { class: "small", title: "Trace a frame between two hosts or ports: every hop, where it is wrapped in VXLAN and unwrapped, every equal-cost path", onclick: () => openTraceBar() }, "Trace…"),
-    h("label", { class: "small", title: "Physical: ports and cabling. Routing: BGP sessions and OSPF adjacencies. Overlay: VTEPs, VXLAN tunnels and the ports carrying each VNI." }, "Layer ", layerSel),
+    h("label", { class: "small", title: "Physical: ports and cabling. Underlay: the routed fabric the VXLAN packets cross (OSPF, IS-IS, PIM, BGP for IP unicast). Overlay: what rides on it (EVPN sessions, VTEPs, VXLAN tunnels, the ports carrying each VNI)." }, "Layer ", layerSel),
     vniLabel,
+    h("label", { class: "small" }, "Namespace ", nsSel),
     h("label", { class: "small", title: "Device label that groups Devices into boxes (an AZ, site or pod). Empty: no groups." }, "Group by ", groupKey),
     h("label", { class: "small", title: "Device label with the role (spine, leaf, …): sets the rows, spines on top" }, "Role ", roleKey),
     h("label", { class: "small", title: "Device label marking border gateways (any value but \"false\")" }, "BGW ", bgwKey),
@@ -140,6 +158,8 @@ export function topologyTab(ctx: TopoContext) {
     h("label", { class: "check small", title: "Reload every 10 seconds while this tab is open; changes are highlighted" }, liveChk, "Live"),
     h("button", { class: "small icon", title: "Reload now", onclick: () => load() }, "↻"),
     h("button", { class: "small", title: "Fit the drawing into the view", onclick: () => { fitted = false; fit(); } }, "Fit"),
+    h("button", { class: "small", title: "Collapse every group into one box (click a group's name to expand it)", onclick: () => { store.set("collapsed", JSON.stringify(graph ? [...new Set(graph.devices.map((d) => label(d, groupKey.value.trim())).filter(Boolean))] : [])); fitted = false; draw(); } }, "Collapse all"),
+    h("button", { class: "small", title: "Expand every group", onclick: () => { store.set("collapsed", "[]"); fitted = false; draw(); } }, "Expand all"),
     h("span", { class: "grow" }), help("topology"));
   // the status sits over the drawing, so its text changing never moves the
   // layout (a wrapping toolbar would otherwise push the drawing up and down)
@@ -164,14 +184,15 @@ export function topologyTab(ctx: TopoContext) {
       case "physical":
         append(legend, ...["verified", "mismatch", "missing", "unexpected", "unknown"].map((st) => h("span", { title: LINK_TEXT[st] }, h("i", { class: "lk lk-" + st }), st)), ...ports);
         break;
-      case "routing":
-        append(legend, h("span", { title: "BGP session, between the devices' session addresses" }, h("i", { class: "ss bgp" }), "BGP"),
-          h("span", { title: "OSPF adjacency, over the physical link" }, h("i", { class: "ss ospf" }), "OSPF"),
+      case "underlay":
+        append(legend, h("span", { title: "OSPF or IS-IS adjacency, over the physical link" }, h("i", { class: "ss ospf" }), "OSPF / IS-IS"),
+          h("span", { title: "BGP session carrying IP unicast (not EVPN)" }, h("i", { class: "ss bgp" }), "BGP (IP)"),
           ...["up", "down", "missing", "partial", "unknown"].map((st) => h("span", { title: SESS_TEXT[st] }, h("i", { class: "ss st-" + st }), st)),
-          h("span", { class: "muted", title: "RR: BGP route reflector. RP: holds a PIM rendezvous point address." }, "RR · RP on the device"));
+          h("span", { class: "muted", title: "RP: holds a PIM rendezvous point address (multicast for broadcasts in the overlay)." }, "RP · PIM on the device"));
         break;
       case "overlay":
-        append(legend, h("span", { title: "VXLAN tunnel between two VTEPs that share a VNI" }, h("i", { class: "ss tun" }), "VXLAN tunnel"),
+        append(legend, h("span", { title: "BGP session carrying L2VPN EVPN: the overlay's control plane" }, h("i", { class: "ss bgp" }), "EVPN session"),
+          h("span", { title: "VXLAN tunnel between two VTEPs that share a VNI" }, h("i", { class: "ss tun" }), "VXLAN tunnel"),
           ...["up", "down"].map((st) => h("span", { title: TUN_TEXT[st] }, h("i", { class: "ss st-" + st }), st)),
           h("span", { title: "A port carrying a VLAN mapped to the VNI (access or trunk)" }, h("i", { class: "pt pt-carry" }), "carries the VNI"),
           h("span", { title: "Border gateway: a BorderGateway object or the BGW label" }, h("i", { class: "pt pt-bgw" }), "border gateway"));
@@ -227,8 +248,18 @@ export function topologyTab(ctx: TopoContext) {
     if (!graph) status.textContent = "Loading…";
     status.classList.add("busy");
     try {
-      const r = await opApi.topology(ctx.options());
+      // the server answers "unchanged" when its watch saw no change since our revision
+      const r = await opApi.topology(ctx.options(), nsSel.value, graph && revNs === nsSel.value ? revision : "");
+      revision = r.revision;
+      revNs = nsSel.value;
       context = r.context;
+      if (r.unchanged || !r.graph) {
+        status.textContent = `${context} · ${new Date(r.time).toLocaleTimeString()}`;
+        return;
+      }
+      for (const d of r.graph.devices) namespaces.add(d.namespace);
+      for (const x of r.graph.resources) namespaces.add(x.namespace);
+      fillNamespaces();
       diff(r.graph);
       graph = r.graph;
       status.textContent = `${context} · ${new Date(r.time).toLocaleTimeString()}`;
@@ -321,8 +352,30 @@ export function topologyTab(ctx: TopoContext) {
   }
   const isNew = (key: string) => (changed.get(key) ?? 0) > Date.now() - 8000;
 
+  // groups collapsed in the drawing (an AZ as one box), kept per browser
+  const collapsedSet = (): Set<string> => { try { return new Set(JSON.parse(store.get("collapsed", "[]"))); } catch { return new Set(); } };
+  function toggleGroup(name: string) {
+    const c = collapsedSet();
+    if (c.has(name)) c.delete(name); else c.add(name);
+    store.set("collapsed", JSON.stringify([...c]));
+    fitted = false;
+    draw();
+  }
+  // node ID -> collapsed group it is hidden in (devices, and the hosts under them)
+  let hiddenIn = new Map<string, string>();
+
   // ----- layout and drawing -----
   const label = (d: TopoDevice, key: string) => (key ? d.labels?.[key] ?? "" : "");
+  // a Device's role: its role label, else a role word in its name
+  // ("az1-spine02", "bl-leaf1"), else ""
+  const roleOf = (d: TopoDevice) => {
+    const r = label(d, roleKey.value.trim()).toLowerCase();
+    if (r && ROLE_ORDER.includes(r)) return r;
+    const words = d.name.toLowerCase().split(/[^a-z]+/);
+    if (words.some((w) => w === "superspine" || w === "ss")) return "superspine";
+    for (const role of ROLE_ORDER) if (words.includes(role)) return role;
+    return r;
+  };
   const roleRank = (r: string) => { const i = ROLE_ORDER.indexOf(r.toLowerCase()); return i >= 0 ? i : r ? 50 : 60; };
   const isBgw = (d: TopoDevice) => { if (d.overlay?.bgw) return true; const v = label(d, bgwKey.value.trim()); return !!v && v !== "false"; };
   // segments drawn in the overlay layer
@@ -386,80 +439,122 @@ export function topologyTab(ctx: TopoContext) {
     const groupBox: { name: string; x: number; y: number; w: number; h: number }[] = [];
     const devGroup = new Map<string, number>();
     let x = 0;
-    // where externals go: after the first group a device they link to is in
-    const extAfter = new Map<number, TopoExternal[]>();
-    const extGroup = (e: TopoExternal) => {
-      let best = groupNames.length - 1;
-      for (const l of g.links) {
-        const other = l.a.node === e.id ? l.b.node : l.b.node === e.id ? l.a.node : "";
-        const d = g.devices.find((x) => x.id === other);
-        if (d) best = Math.min(best, groupNames.indexOf(gk ? label(d, gk) || "(no " + gk.split("/").pop() + ")" : ""));
-      }
-      return best;
+    // Tiers, shared by every group so a row means the same everywhere:
+    // super spines (and unmanaged boxes joining sites or spines, a DCI router),
+    // spines, leaves and border gateways, other roles, hosts.
+    const tierOf = (d: TopoDevice) => {
+      const r = roleOf(d);
+      if (r === "superspine" || r === "super-spine") return 0;
+      if (r === "spine") return 1;
+      if (r === "server" || r === "host") return 4;
+      const rank = roleRank(r);
+      return rank < 50 || isBgw(d) ? 2 : 3;
     };
-    // a neighbor linked to a single Device (a host on a leaf) sits right under
-    // that Device; others (a DCI router between sites) go beside the groups
-    const hostOf = new Map<string, string>();
+    const groupOf = (d: TopoDevice) => (gk ? label(d, gk) || "(no " + gk.split("/").pop() + ")" : "");
+    const devById = new Map(g.devices.map((d) => [d.id, d]));
+    const peersOf = (id: string) => [...new Set(g.links.filter((l) => l.a.node === id || l.b.node === id).map((l) => (l.a.node === id ? l.b.node : l.a.node)))];
+    // A neighbor linked only to leaves of one group (a host, single or
+    // dual-homed) sits under them; one linked to leaves or border gateways of
+    // several groups (a DCI router) sits between those groups, level with
+    // them; others (a core above the spines) go in the top tier.
+    const hostOf = new Map<string, string[]>();
+    const betweenAfter = new Map<number, TopoExternal[]>();
+    const between = new Set<string>();
     for (const e of g.externals) {
-      const peers = new Set(g.links.filter((l) => l.a.node === e.id || l.b.node === e.id).map((l) => (l.a.node === e.id ? l.b.node : l.a.node)));
-      const only = peers.size === 1 ? [...peers][0] : "";
-      if (only && !only.startsWith("ext:")) hostOf.set(e.id, only);
+      const ds = peersOf(e.id).map((id) => devById.get(id));
+      if (!ds.length || !ds.every((d) => d && tierOf(d) >= 2)) continue;
+      const gs = [...new Set(ds.map((d) => groupNames.indexOf(groupOf(d!))))].sort((a, b) => a - b);
+      if (gs.length === 1) { hostOf.set(e.id, ds.map((d) => d!.id)); continue; }
+      between.add(e.id);
+      (betweenAfter.get(gs[0]) ?? betweenAfter.set(gs[0], []).get(gs[0])!).push(e);
     }
-    for (const e of g.externals) { if (hostOf.has(e.id)) continue; const i = extGroup(e); (extAfter.get(i) ?? extAfter.set(i, []).get(i)!).push(e); }
+    const used = new Set<number>(g.devices.map(tierOf));
+    if (g.externals.some((e) => !hostOf.has(e.id) && !between.has(e.id))) used.add(0);
+    if (between.size) used.add(2);
+    if (hostOf.size) used.add(4);
+    const tiers = [...used].sort((a, b) => a - b);
+    const tierY = (t: number) => 40 + tiers.indexOf(t) * (BOX_H + ROW_GAP);
 
+    // the boxes joining this group to a later one, in the gap after it
+    const placeBetween = (gi: number) => {
+      const es = (betweenAfter.get(gi) ?? []).sort((a, b) => a.name.localeCompare(b.name));
+      for (const e of es) { pos.set(e.id, { x, y: tierY(2), w: 150, h: BOX_H }); x += 150 + 30; }
+      if (es.length) x += COL_GAP - 30;
+    };
+    const collapsed = gk ? collapsedSet() : new Set<string>();
+    hiddenIn = new Map();
     groupNames.forEach((gn, gi) => {
       const devs = groups.get(gn)!;
+      const hostsHere = [...hostOf].filter(([, ds]) => ds.some((d) => devs.some((x) => x.id === d))).map(([e]) => e);
+      if (collapsed.has(gn)) {
+        const t = Math.min(...devs.map(tierOf));
+        const box = { x: x + GROUP_PAD, y: tierY(t), w: 230, h: BOX_H };
+        pos.set("grp:" + gn, box);
+        for (const d of devs) { pos.set(d.id, box); devGroup.set(d.id, gi); hiddenIn.set(d.id, gn); }
+        for (const e of hostsHere) { pos.set(e, box); hiddenIn.set(e, gn); }
+        groupBox.push({ name: gn, x, y: box.y - 40, w: box.w + GROUP_PAD * 2, h: BOX_H + 70 });
+        x += box.w + GROUP_PAD * 2 + COL_GAP;
+        placeBetween(gi);
+        return;
+      }
       const rows = new Map<number, TopoDevice[]>();
-      for (const d of devs) { const r = roleRank(label(d, rk)); (rows.get(r) ?? rows.set(r, []).get(r)!).push(d); }
-      const ranks = [...rows.keys()].sort((a, b) => a - b);
-      const rowW = ranks.map((r) => rows.get(r)!.reduce((w, d) => w + boxW(d) + 30, -30));
-      const gw = Math.max(...rowW) + GROUP_PAD * 2;
-      ranks.forEach((r, ri) => {
-        const ds = rows.get(r)!.sort((a, b) => a.name.localeCompare(b.name));
-        let cx = x + GROUP_PAD + (gw - GROUP_PAD * 2 - rowW[ri]) / 2;
+      for (const d of devs) { const t = tierOf(d); (rows.get(t) ?? rows.set(t, []).get(t)!).push(d); }
+      const ts = [...rows.keys()].sort((a, b) => a - b);
+      const rowW = ts.map((t) => rows.get(t)!.reduce((w, d) => w + boxW(d) + 30, -30));
+      // hosts under their leaves: the group is at least as wide as they are
+      const hostW = hostsHere.length * 146 - 16;
+      const gw = Math.max(...rowW, hostW) + GROUP_PAD * 2;
+      ts.forEach((t, ti) => {
+        const ds = rows.get(t)!.sort((a, b) => a.name.localeCompare(b.name));
+        let cx = x + GROUP_PAD + (gw - GROUP_PAD * 2 - rowW[ti]) / 2;
         for (const d of ds) {
           const w = boxW(d);
-          pos.set(d.id, { x: cx, y: 40 + ri * (BOX_H + ROW_GAP), w, h: BOX_H });
+          pos.set(d.id, { x: cx, y: tierY(t), w, h: BOX_H });
           devGroup.set(d.id, gi);
           cx += w + 30;
         }
       });
-      const hosts = devs.some((d) => [...hostOf.values()].includes(d.id));
-      const gh = ranks.length * (BOX_H + ROW_GAP) - ROW_GAP + 70 + (hosts ? HOST_GAP + BOX_H : 0);
-      groupBox.push({ name: gn, x, y: 0, w: gw, h: gh });
+      const top = tierY(ts[0]) - 40;
+      const bottom = (hostsHere.length ? tierY(4) : tierY(ts[ts.length - 1])) + BOX_H + 30;
+      groupBox.push({ name: gn, x, y: top, w: gw, h: bottom - top });
       x += gw + COL_GAP;
-      const exts = extAfter.get(gi) ?? [];
-      if (exts.length) {
-        let ey = 40 + (BOX_H + ROW_GAP);
-        for (const e of exts) {
-          // level with the devices it connects to
-          const ys = g.links.filter((l) => l.a.node === e.id || l.b.node === e.id)
-            .map((l) => pos.get(l.a.node === e.id ? l.b.node : l.a.node)?.y).filter((v): v is number => v !== undefined);
-          const y = ys.length ? Math.max(...ys) : ey;
-          pos.set(e.id, { x, y, w: 150, h: BOX_H });
-          ey = y + BOX_H + 30;
-        }
-        x += 150 + COL_GAP;
-      }
+      placeBetween(gi);
     });
-    // hosts under their Device, side by side when there are several
+    // hosts in the host tier, under the leaves they hang off, side by side
+    // when several share them
     const under = new Map<string, TopoExternal[]>();
-    for (const e of g.externals) { const d = hostOf.get(e.id); if (d) (under.get(d) ?? under.set(d, []).get(d)!).push(e); }
-    for (const [d, es] of under) {
-      const dp = pos.get(d);
-      if (!dp) continue;
+    for (const e of g.externals) { const ds = hostOf.get(e.id); if (ds) { const k = [...ds].sort().join(","); (under.get(k) ?? under.set(k, []).get(k)!).push(e); } }
+    const hostRow: Placed[] = [];
+    for (const [k, es] of under) {
+      const ps = k.split(",").map((d) => pos.get(d)!).filter(Boolean);
+      if (!ps.length || es.every((e) => hiddenIn.has(e.id))) continue;
+      const cx = ps.reduce((s, p) => s + p.x + p.w / 2, 0) / ps.length;
       const w = 130, gap = 16, span = es.length * w + (es.length - 1) * gap;
-      es.sort((a, b) => a.name.localeCompare(b.name)).forEach((e, i) =>
-        pos.set(e.id, { x: dp.x + dp.w / 2 - span / 2 + i * (w + gap), y: dp.y + dp.h + HOST_GAP, w, h: BOX_H }));
+      es.sort((a, b) => a.name.localeCompare(b.name)).forEach((e, i) => {
+        const p = { x: cx - span / 2 + i * (w + gap), y: tierY(4), w, h: BOX_H };
+        pos.set(e.id, p);
+        hostRow.push(p);
+      });
     }
-    // externals placed after the last group may still lack a level: fix y now that all devices are placed
+    // the top tier: centred over what each box links to, pushed apart when
+    // two would overlap
+    const topRow: { e: TopoExternal; cx: number }[] = [];
     for (const e of g.externals) {
-      if (hostOf.has(e.id)) continue;
-      const p = pos.get(e.id)!;
-      const ys = g.links.filter((l) => l.a.node === e.id || l.b.node === e.id)
-        .map((l) => pos.get(l.a.node === e.id ? l.b.node : l.a.node)?.y).filter((v): v is number => v !== undefined);
-      if (ys.length) p.y = Math.max(...ys);
+      if (hostOf.has(e.id) || between.has(e.id)) continue;
+      const ps = peersOf(e.id).map((id) => pos.get(id)).filter((p): p is Placed => !!p);
+      topRow.push({ e, cx: ps.length ? ps.reduce((s, p) => s + p.x + p.w / 2, 0) / ps.length : x + 75 });
     }
+    const placeRow = (items: { x: number; w: number }[], gap: number) => {
+      items.sort((a, b) => a.x - b.x);
+      for (let i = 1; i < items.length; i++) items[i].x = Math.max(items[i].x, items[i - 1].x + items[i - 1].w + gap);
+    };
+    const tops = topRow.map(({ e, cx }) => { const p = { x: cx - 75, y: tierY(0), w: 150, h: BOX_H }; pos.set(e.id, p); return p; });
+    // super spine Devices share the row: keep the unmanaged boxes off them
+    const superDevs = g.devices.filter((d) => tierOf(d) === 0 && !hiddenIn.has(d.id)).map((d) => pos.get(d.id)!);
+    placeRow(tops, 30);
+    for (const p of tops) for (const q of superDevs) if (p.x < q.x + q.w + 30 && q.x < p.x + p.w + 30) p.x = q.x + q.w + 30;
+    placeRow(hostRow, 16);
+
 
     // which edge each linked port sits on: towards its peer
     const portEdge = new Map<string, "top" | "bottom">();
@@ -474,12 +569,28 @@ export function topologyTab(ctx: TopoContext) {
     // group frames
     for (const gb of groupBox) {
       if (!gk) continue;
-      layer.append(s("rect", { class: "topo-group", x: gb.x, y: gb.y, width: gb.w, height: gb.h, rx: 10 }),
-        s("text", { class: "topo-group-label", x: gb.x + 12, y: gb.y + 20 }, gb.name));
+      const closed = collapsed.has(gb.name);
+      const label = s("text", { class: "topo-group-label toggle", x: gb.x + 12, y: gb.y + 20 }, s("title", {}, closed ? "Expand this group" : "Collapse this group into one box"), `${closed ? "▸" : "▾"} ${gb.name}`);
+      label.addEventListener("click", clicked(() => toggleGroup(gb.name)));
+      layer.append(s("rect", { class: "topo-group", x: gb.x, y: gb.y, width: gb.w, height: gb.h, rx: 10 }), label);
+      if (closed) {
+        const devs = groups.get(gb.name) ?? [];
+        const ready = devs.filter((d) => d.ready === "True").length;
+        const p = pos.get("grp:" + gb.name)!;
+        const drift = devs.reduce((n, d) => n + (deviceCmp(d)?.fail ?? 0), 0);
+        const node = s("g", { class: "topo-dev topo-gnode" + (devs.some((d) => hl?.nodes.has(d.id)) ? " hl" : "") + (ready < devs.length ? " notready" : "") },
+          s("title", {}, `${gb.name}: ${devs.map((d) => d.name).join(", ")}\nClick to expand`),
+          s("rect", { class: "topo-box", x: p.x, y: p.y, width: p.w, height: p.h, rx: 6 }),
+          s("text", { class: "topo-name", x: p.x + 12, y: p.y + 24 }, `▸ ${gb.name}`),
+          s("text", { class: "topo-sub", x: p.x + 12, y: p.y + 44 }, `${devs.length} devices · ${ready} ready${drift ? ` · ${drift} drift` : ""}`));
+        node.addEventListener("click", clicked(() => toggleGroup(gb.name)));
+        layer.append(node);
+      }
     }
 
     // devices
     for (const d of g.devices) {
+      if (hiddenIn.has(d.id)) continue;
       const p = pos.get(d.id)!;
       const gEl = s("g", { class: "topo-dev" + (isSel("device", d.id) ? " sel" : "") + hlClass("nodes", d.id) + (isNew("dev:" + d.id) ? " chg" : "") + (d.ready === "True" ? "" : " notready") });
       gEl.addEventListener("click", clicked(() => select({ t: "device", id: d.id })));
@@ -515,6 +626,7 @@ export function topologyTab(ctx: TopoContext) {
 
     // externals
     for (const e of g.externals) {
+      if (hiddenIn.has(e.id)) continue;
       const p = pos.get(e.id)!;
       const gEl = s("g", { class: "topo-dev ext" + (isSel("ext", e.id) ? " sel" : "") + hlClass("nodes", e.id) });
       gEl.addEventListener("click", clicked(() => select({ t: "ext", id: e.id })));
@@ -531,6 +643,7 @@ export function topologyTab(ctx: TopoContext) {
     const linkLayer = s("g", { class: "topo-links" + (lay === "physical" ? "" : " faint") });
     const linkPath = new Map<string, string>();
     for (const l of g.links) {
+      if (inside(l.a.node, l.b.node)) continue;
       const a = endPoint(l.a, pos, portPos), b = endPoint(l.b, pos, portPos);
       if (!a || !b) continue;
       const dy = Math.max(40, Math.abs(b.y - a.y) / 2);
@@ -545,7 +658,7 @@ export function topologyTab(ctx: TopoContext) {
     }
     // the layer on top of the links, still under the devices
     const over = s("g", { class: "topo-over" });
-    if (lay === "routing") drawRouting(g, pos, linkPath, over);
+    if (lay === "underlay") drawUnderlay(g, pos, linkPath, over);
     if (lay === "overlay") drawOverlay(g, pos, over);
     if (trace) drawTrace(g, linkPath, over);
     layer.prepend(linkLayer, over);
@@ -555,17 +668,17 @@ export function topologyTab(ctx: TopoContext) {
   // the third line of a device box: what the layer is about
   function subLine(d: TopoDevice, linked: Set<string>) {
     switch (layer_()) {
-      case "routing": {
+      case "underlay": {
         const r = d.routing;
         if (!r) return "no routing objects";
-        return [r.asn ? "AS " + r.asn : "", r.rr ? "RR" : "", r.rp?.length ? "RP" : "", r.ospf?.length ? "OSPF" : "", r.isis?.length ? "IS-IS" : "", r.pim ? "PIM" : "",
-          r.routerId ? "id " + r.routerId : ""].filter(Boolean).join(" · ");
+        return [r.ospf?.length ? "OSPF" : "", r.isis?.length ? "IS-IS" : "", r.pim ? "PIM" : "", r.rp?.length ? "RP" : "", r.routerId ? "id " + r.routerId : ""].filter(Boolean).join(" · ");
       }
       case "overlay": {
-        const o = d.overlay;
-        if (!o) return "no VTEP";
+        const o = d.overlay, r = d.routing;
         const vnis = graph?.segments.filter((sg) => sg.members.some((m) => m.device === d.id)).map((sg) => sg.vni) ?? [];
-        return [o.vtep ? "VTEP " + o.vtep : "", o.bgw ? `BGW site ${o.bgw.multisiteId ?? "?"}` : "", vnis.length ? "VNI " + vnis.join(",") : ""].filter(Boolean).join(" · ");
+        const evpn = graph?.sessions.some((x) => overlaySess(x) && (x.a.node === d.id || x.b.node === d.id));
+        return [r?.asn && evpn ? "AS " + r.asn : "", r?.rr && evpn ? "RR" : "", o?.vtep ? "VTEP " + o.vtep : "", o?.bgw ? `BGW site ${o.bgw.multisiteId ?? "?"}` : "",
+          vnis.length ? "VNI " + vnis.join(",") : ""].filter(Boolean).join(" · ") || "not in the overlay";
       }
       default:
         return d.logical.map((l) => l.name + (l.iface?.ipv4?.[0] ? " " + l.iface.ipv4[0] : "")).join("  ") || hiddenPorts(d, linked);
@@ -605,14 +718,21 @@ export function topologyTab(ctx: TopoContext) {
     return out;
   }
 
-  function drawRouting(g: TopoGraph, pos: Map<string, Placed>, linkPath: Map<string, string>, into: SVGGElement) {
-    // OSPF adjacencies run over their link
+  function drawUnderlay(g: TopoGraph, pos: Map<string, Placed>, linkPath: Map<string, string>, into: SVGGElement) {
+    // IGP adjacencies run over their link
     for (const x of g.sessions.filter((y) => y.proto !== "bgp")) {
       const d = x.link ? linkPath.get(x.link) : undefined;
       if (!d) continue;
       into.append(sessEl(x, d));
     }
-    const bgp = g.sessions.filter((y) => y.proto === "bgp");
+    drawBGP(g.sessions.filter((y) => y.proto === "bgp" && !overlaySess(y)), pos, into);
+  }
+
+  // both ends hidden in the same collapsed group: nothing to draw between them
+  const inside = (a: string, b: string) => { const x = hiddenIn.get(a); return !!x && x === hiddenIn.get(b); };
+
+  function drawBGP(bgp: TopoSession[], pos: Map<string, Placed>, into: SVGGElement) {
+    bgp = bgp.filter((x) => !inside(x.a.node, x.b.node));
     const paths = arcs(bgp.map((x) => ({ id: x.id, a: x.a.node, b: x.b.node })), pos);
     for (const x of bgp) { const d = paths.get(x.id); if (d) into.append(sessEl(x, d)); }
   }
@@ -626,7 +746,9 @@ export function topologyTab(ctx: TopoContext) {
   }
 
   function drawOverlay(g: TopoGraph, pos: Map<string, Placed>, into: SVGGElement) {
-    const ts = tunnels(g);
+    // the control plane: EVPN sessions, under the tunnels
+    drawBGP(g.sessions.filter(overlaySess), pos, into);
+    const ts = tunnels(g).filter((t) => !inside(t.a, t.b));
     const paths = arcs(ts, pos);
     for (const t of ts) {
       const d = paths.get(t.id);
@@ -893,7 +1015,7 @@ export function topologyTab(ctx: TopoContext) {
         ["Links", h("span", {}, ...[...states].map(([st, n]) => h("span", { class: "tag lk-tag lk-" + st, title: LINK_TEXT[st] }, `${n} ${st}`)))],
         ["Resources", String(g.resources.length)]]),
       g.skipped?.length ? h("p", { class: "err small" }, "Not allowed to list: " + g.skipped.join(", ")) : null,
-      ...routingSummary(g), ...overlaySummary(g), compareOverview(g),
+      ...underlaySummary(g), ...overlaySummary(g), compareOverview(g),
       section("Every kind the operator serves",
         h("p", { class: "muted small" }, "Grouped by what they configure. Click a kind to list its objects; kinds with none are greyed out."),
         ...CAT_ORDER.filter((c) => byCat.has(c)).map((c) => h("div", { class: "topo-cat" },
@@ -926,7 +1048,7 @@ export function topologyTab(ctx: TopoContext) {
         ["Labels", Object.keys(d.labels ?? {}).length ? h("div", { class: "small mono" }, ...Object.entries(d.labels!).map(([k, v]) => h("div", {}, `${k}=${v}`))) : ""]]),
       section(`Ports in use (${used.length} of ${d.ports.length})`, portTable(d, used)),
       d.logical.length ? section("Logical interfaces", portTable(d, d.logical)) : null,
-      d.routing ? section("Routing", kv([["AS", d.routing.asn ? String(d.routing.asn) : ""], ["Router ID", d.routing.routerId ?? ""],
+      d.routing ? section("Routing (underlay and EVPN)", kv([["AS", d.routing.asn ? String(d.routing.asn) : ""], ["Router ID", d.routing.routerId ?? ""],
         ["Route reflector", d.routing.rr ? "yes, for some peers" : ""], ["OSPF", (d.routing.ospf ?? []).join(", ")], ["IS-IS", (d.routing.isis ?? []).join(", ")],
         ["PIM", d.routing.pim ? `yes${d.routing.rpTargets?.length ? ", RP " + d.routing.rpTargets.join(", ") : ""}` : ""],
         ["Holds RP", (d.routing.rp ?? []).join(", ")]]),
@@ -1020,28 +1142,39 @@ export function topologyTab(ctx: TopoContext) {
       return h("div", {}, goSeg(sg), " ", m ? readyTag(m.ready, m.reason) : h("span", { class: "muted small" }, `${sg.members.length} devices`)); }))
     : h("p", { class: "muted small" }, "No VNIs.");
 
-  function routingSummary(g: TopoGraph): Child[] {
-    if (!g.sessions.length) return [];
-    const count = (proto: string) => {
-      const m = new Map<string, number>();
-      for (const x of g.sessions) if (x.proto === proto) m.set(x.state, (m.get(x.state) ?? 0) + 1);
-      return h("span", {}, ...[...m].map(([st, n]) => h("span", { class: "tag ss-tag st-" + st, title: SESS_TEXT[st] }, `${n} ${st}`)));
-    };
-    const bad = g.sessions.filter((x) => x.state !== "up");
-    return [section("Routing",
-      kv([["BGP sessions", count("bgp")], ["OSPF adjacencies", count("ospf")]]),
-      bad.length ? h("div", {}, h("div", { class: "muted small" }, "Not up"), sessList(bad)) : h("p", { class: "muted small" }, "Every session is up."),
-      layer_() !== "routing" ? h("button", { class: "small", onclick: () => { layerSel.value = "routing"; store.set("layer", "routing"); draw(); renderSide(); } }, "Show the routing layer") : null)];
+  const countStates = (xs: TopoSession[]) => {
+    const m = new Map<string, number>();
+    for (const x of xs) m.set(x.state, (m.get(x.state) ?? 0) + 1);
+    return m.size ? h("span", {}, ...[...m].map(([st, n]) => h("span", { class: "tag ss-tag st-" + st, title: SESS_TEXT[st] }, `${n} ${st}`))) : "none";
+  };
+  const showLayer = (l: Layer, text: string) => layer_() !== l
+    ? h("button", { class: "small", onclick: () => { layerSel.value = l; store.set("layer", l); draw(); renderSide(); } }, text) : null;
+
+  function underlaySummary(g: TopoGraph): Child[] {
+    const xs = g.sessions.filter((x) => !overlaySess(x));
+    if (!xs.length) return [];
+    const bad = xs.filter((x) => x.state !== "up");
+    const rps = g.devices.filter((d) => d.routing?.rp?.length).map((d) => d.name);
+    return [section("Underlay",
+      h("p", { class: "muted small" }, "The routed fabric: it carries the VXLAN packets between the VTEPs."),
+      kv([["OSPF / IS-IS adjacencies", countStates(xs.filter((x) => x.proto !== "bgp"))], ["BGP (IP unicast)", countStates(xs.filter((x) => x.proto === "bgp"))],
+        ["PIM rendezvous points", rps.join(", ")]]),
+      bad.length ? h("div", {}, h("div", { class: "muted small" }, "Not up"), sessList(bad)) : h("p", { class: "muted small" }, "Every adjacency and session is up."),
+      showLayer("underlay", "Show the underlay"))];
   }
 
   function overlaySummary(g: TopoGraph): Child[] {
     if (!g.segments.length && !g.devices.some((d) => d.overlay)) return [];
     const vteps = g.devices.filter((d) => d.overlay?.vtep);
     const bgws = g.devices.filter((d) => d.overlay?.bgw);
+    const evpn = g.sessions.filter(overlaySess);
+    const bad = evpn.filter((x) => x.state !== "up");
     return [section("Overlay",
-      kv([["VTEPs", vteps.map((d) => d.name).join(", ") || "none"], ["Border gateways", bgws.map((d) => d.name).join(", ")]]),
+      h("p", { class: "muted small" }, "What rides on the underlay: EVPN sessions tell each VTEP which hosts are behind which VTEP; VXLAN carries the frames."),
+      kv([["EVPN sessions", countStates(evpn)], ["VTEPs", vteps.map((d) => d.name).join(", ") || "none"], ["Border gateways", bgws.map((d) => d.name).join(", ")]]),
+      bad.length ? h("div", {}, h("div", { class: "muted small" }, "EVPN sessions not up"), sessList(bad)) : null,
       segList(g.segments),
-      layer_() !== "overlay" ? h("button", { class: "small", onclick: () => { layerSel.value = "overlay"; store.set("layer", "overlay"); draw(); renderSide(); } }, "Show the overlay layer") : null)];
+      showLayer("overlay", "Show the overlay"))];
   }
 
   function sessView(x: TopoSession): Child[] {
@@ -1225,7 +1358,7 @@ export function topologyTab(ctx: TopoContext) {
 
   async function runTrace(vni: number, from: TraceEnd, to: TraceEnd) {
     try {
-      trace = (await opApi.trace(ctx.options(), vni, from, to)).trace;
+      trace = (await opApi.trace(ctx.options(), vni, from, to, nsSel.value)).trace;
       traceBranch = 0;
       select({ t: "trace" }, true);
     } catch (e) { toast(errText(e), "err"); }
@@ -1238,7 +1371,31 @@ export function topologyTab(ctx: TopoContext) {
     for (const m of sg.members) {
       const d = devById(m.device);
       if (!d || !m.vlan) continue;
-      if (!/cisco/i.test(d.provider ?? "")) { errors.push(`${d.name}: reading MAC tables is implemented for NX-OS only`); continue; }
+      const nxos = /cisco/i.test(d.provider ?? ""), srl = /srlinux|nokia/i.test(d.provider ?? "");
+      if (!nxos && !srl) { errors.push(`${d.name}: reading MAC tables is implemented for NX-OS and SR Linux`); continue; }
+      if (srl) {
+        // SR Linux: every MAC-VRF's table; an entry's destination is a
+        // subinterface ("ethernet-1/1.0") or a VXLAN tunnel with the remote VTEP
+        try {
+          const sid = await ctx.session(d.namespace, d.name);
+          const res = await api.get(sid, ["/network-instance/bridge-table/mac-table/mac"], "ALL", "");
+          const walk = (v: unknown) => {
+            if (Array.isArray(v)) { v.forEach(walk); return; }
+            if (!v || typeof v !== "object") return;
+            const o = v as Record<string, unknown>;
+            if (typeof o.address === "string" && typeof o.destination === "string") {
+              const dest = o.destination;
+              const ip = /(\d+\.\d+\.\d+\.\d+)/.exec(dest)?.[1];
+              const remote = /vxlan|vtep/i.test(dest) ? ip ?? dest : undefined;
+              found.push({ mac: o.address, dev: m.device, port: remote ? dest : dest.replace(/\.\d+$/, ""), remote });
+              return;
+            }
+            Object.values(o).forEach(walk);
+          };
+          walk(res.data);
+        } catch (e) { errors.push(`${d.name}: ${errText(e)}`); }
+        continue;
+      }
       try {
         const sid = await ctx.session(d.namespace, d.name);
         const res = await api.get(sid, ["/System/mac-items/table-items/vlan-items"], "ALL", "");
@@ -1300,7 +1457,9 @@ export function topologyTab(ctx: TopoContext) {
         ` Path ${i + 1}: via ${t.paths[i].filter((x) => x.role === "spine (transit)" || x.role === "border gateway" || x.role.startsWith("DCI")).map((x) => nodeName(x.node)).join(", ") || "direct"}`))) : null,
       ...p.map((hop, i) => h("div", { class: "trace-hop" + (hop.wrap ? " wrap-" + hop.wrap : "") },
         h("div", { class: "trace-hop-head" }, h("span", { class: "trace-n" }, String(i + 1)), " ", hop.node.startsWith("ext:") ? nodeName(hop.node) : goNode(hop.node),
-          " ", h("span", { class: "muted small" }, hop.role), hop.wrap ? h("span", { class: "tag trace-wrap" }, WRAP[hop.wrap] ?? hop.wrap) : null),
+          " ", h("span", { class: "muted small" }, hop.role), hop.wrap ? h("span", { class: "tag trace-wrap" }, WRAP[hop.wrap] ?? hop.wrap) : null,
+          h("span", { class: "tag layer-tag", title: "The layer this hop works at" },
+            hop.role.includes("host") ? "host" : hop.wrap ? "overlay ↔ underlay" : hop.role === "bridge" ? "L2" : "underlay")),
         h("div", { class: "small" }, [hop.in ? `in ${hop.in}` : "", hop.out ? `out ${hop.out}` : ""].filter(Boolean).join(" · ")),
         h("div", { class: "small" }, hop.action),
         hop.headers?.length ? h("details", { class: "small", open: !!hop.wrap || i === p.length - 1 },

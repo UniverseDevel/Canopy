@@ -134,7 +134,10 @@ func (s *Server) opResources(w http.ResponseWriter, r *http.Request) {
 // opTopology returns the cluster's topology: every operator object, placed on
 // the Devices, ports and links it configures (read-only; no device is contacted).
 func (s *Server) opTopology(w http.ResponseWriter, r *http.Request) {
-	var req opReq
+	var req struct {
+		opReq
+		Since string `json:"since"` // the revision the caller has
+	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, err, 0)
 		return
@@ -144,14 +147,22 @@ func (s *Server) opTopology(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err, 0)
 		return
 	}
-	objs, kinds, skipped, err := cl.AllObjects(r.Context(), req.Namespace)
+	// from the watch cache; when nothing changed since the revision the
+	// caller has, say so instead of sending the whole graph again
+	wt, err := cl.WatchObjects(r.Context(), req.Namespace)
 	if err != nil {
 		writeErr(w, err, 0)
 		return
 	}
+	rev := wt.Revision()
+	if req.Since != "" && req.Since == rev {
+		writeJSON(w, map[string]any{"context": cl.Context, "unchanged": true, "revision": rev, "time": time.Now().UTC()})
+		return
+	}
+	objs, kinds, skipped := wt.Objects()
 	g := topology.Build(objs, kinds)
 	g.Skipped = skipped
-	writeJSON(w, map[string]any{"context": cl.Context, "graph": g, "time": time.Now().UTC()})
+	writeJSON(w, map[string]any{"context": cl.Context, "graph": g, "revision": rev, "time": time.Now().UTC()})
 }
 
 func (s *Server) opPause(w http.ResponseWriter, r *http.Request) {
