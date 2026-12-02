@@ -190,6 +190,13 @@ const topoTab = topologyTab({
   options: () => opOptions(),
   openDevice: (ns, name) => { const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name); if (d) { activeOpTab = "Resources"; selectCluster(d); showTab("Resources"); } else toast(`${ns}/${name} isn't in the cluster list; reload it`, "err"); },
   groupingChanged: () => renderDevices(),
+  deviceSelected: (ns, name) => {
+    const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name);
+    if (!d || d.key === selectedClusterKey) return;
+    selectedClusterKey = d.key;
+    store.set("cluster.selected", d.key);
+    renderDevices();
+  },
   // a gNMI session to a cluster Device, connecting it (read-only) when needed
   session: async (ns, name) => {
     const d = devices.find((x) => x.k8s && x.k8s.namespace === ns && x.k8s.name === name);
@@ -553,6 +560,7 @@ function selectCluster(d: Device) {
   store.set("cluster.selected", d.key);
   renderDevices();
   if (activeOpTab === "Resources") opTab.refresh(); else if (activeOpTab === "Fixtures") fxTab.refresh();
+  else if (activeOpTab === "Topology" && d.k8s) topoTab.showDevice(d.k8s.namespace, d.k8s.name);
 }
 
 // ---------- cluster (operator mode) ----------

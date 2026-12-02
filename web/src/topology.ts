@@ -16,6 +16,7 @@ export interface TopoContext {
   openDevice(namespace: string, name: string): void; // select it in the cluster list, show Resources
   session(namespace: string, name: string): Promise<string>; // a gNMI session to the Device (connects read-only when needed)
   groupingChanged?(): void; // the group label changed: the cluster list regroups
+  deviceSelected?(namespace: string, name: string): void; // a Device (or one of its ports) picked here: the cluster list follows
 }
 
 // The comparison with the devices (phase 5): every object on a Device run
@@ -828,11 +829,15 @@ export function topologyTab(ctx: TopoContext) {
 
   // select shows x in the side panel and highlights it in the drawing; from the
   // side panel (focus), the drawing also moves to it when it's out of view
-  function select(x: Sel, focus = false) {
+  function select(x: Sel, focus = false, fromList = false) {
     sel = x;
     draw();
     renderSide();
     if (focus) focusHL();
+    // the cluster list selects the same Device, so Resources and the header follow
+    const id = x.t === "device" ? x.id : x.t === "port" ? x.dev : "";
+    const d = id ? graph?.devices.find((y) => y.id === id) : undefined;
+    if (d && !fromList) ctx.deviceSelected?.(d.namespace, d.name);
   }
 
   // ----- highlight: what the selection is, or configures, in the drawing -----
@@ -1803,6 +1808,12 @@ export function topologyTab(ctx: TopoContext) {
   return {
     el,
     refresh() { if (!graph) load(); else { draw(); schedule(); } },
+    // a Device picked in the cluster list: select it here too (when drawn)
+    showDevice(namespace: string, name: string) {
+      const d = graph?.devices.find((y) => y.namespace === namespace && y.name === name);
+      if (!d || (sel.t === "device" && sel.id === d.id)) return;
+      select({ t: "device", id: d.id }, true, true);
+    },
   };
 }
 
