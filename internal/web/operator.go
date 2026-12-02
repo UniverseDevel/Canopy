@@ -186,6 +186,10 @@ func (s *Server) opPause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err, 0)
 		return
 	}
+	if err := s.writable(req.Options); err != nil {
+		writeErr(w, err, 0)
+		return
+	}
 	cl, err := s.svc.Operator(s.opts(req.Options))
 	if err != nil {
 		writeErr(w, err, 0)
@@ -296,6 +300,10 @@ func (s *Server) opApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err, 0)
 		return
 	}
+	if err := s.writable(req.Options); err != nil {
+		writeErr(w, err, 0)
+		return
+	}
 	start := time.Now()
 	done, applied, err := s.svc.ApplySamples(r.Context(), s.opts(req.Options), req.Namespace, req.Device, req.YAML)
 	cmd := "kubectl apply --server-side --field-manager=canopy --force-conflicts -f - <<'EOF'\n" + applied + "EOF"
@@ -315,6 +323,10 @@ func (s *Server) opRemove(w http.ResponseWriter, r *http.Request) {
 		YAML string `json:"yaml"`
 	}
 	if err := decode(r, &req); err != nil {
+		writeErr(w, err, 0)
+		return
+	}
+	if err := s.writable(req.Options); err != nil {
 		writeErr(w, err, 0)
 		return
 	}

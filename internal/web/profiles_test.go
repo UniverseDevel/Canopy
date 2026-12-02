@@ -130,3 +130,47 @@ func TestProfileEndpoints(t *testing.T) {
 		t.Fatalf("get = %+v", c)
 	}
 }
+
+func TestReadOnlyClusterRefusesWrites(t *testing.T) {
+	t.Setenv("CANOPY_CONFIG_DIR", t.TempDir())
+	if err := writeOpConfig(opConfig{Active: "lab", Profiles: []opProfile{
+		{Name: "lab"}, {Name: "shared", opSettings: opSettings{ReadOnly: true}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{token: testToken, audit: newAudit()}
+	if err := s.writable(app.OperatorOptions{Profile: "lab"}); err != nil {
+		t.Fatalf("lab: %v", err)
+	}
+	if err := s.writable(app.OperatorOptions{Profile: "shared"}); err == nil {
+		t.Fatal("a read-only cluster accepted a write")
+	}
+	// every writing endpoint refuses before touching the cluster
+	h := s.routes()
+	opts := map[string]any{"profile": "shared"}
+	ref := map[string]any{"kind": "Interface", "namespace": "lab", "name": "eth1"}
+	for _, c := range []struct {
+		url  string
+		body map[string]any
+	}{
+		{"/api/operator/pause", map[string]any{"options": opts, "kind": "Device", "namespace": "lab", "name": "leaf1", "paused": true}},
+		{"/api/operator/apply", map[string]any{"options": opts, "namespace": "lab", "device": "leaf1", "yaml": "x: 1"}},
+		{"/api/operator/remove", map[string]any{"options": opts, "namespace": "lab", "yaml": "x: 1"}},
+		{"/api/operator/object/update", map[string]any{"options": opts, "ref": ref, "spec": "a: 1"}},
+		{"/api/operator/object/patch", map[string]any{"options": opts, "ref": ref, "fields": map[string]any{"a": 1}}},
+		{"/api/operator/object/delete", map[string]any{"options": opts, "ref": ref}},
+		{"/api/operator/object/pause", map[string]any{"options": opts, "ref": ref, "paused": true}},
+	} {
+		b, _ := json.Marshal(c.body)
+		r := httptest.NewRequest("POST", c.url, bytes.NewReader(b))
+		r.Host = "127.0.0.1:8765"
+		r.Header.Set("X-Canopy-Token", testToken)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var got struct{ Error struct{ Code string } }
+		json.Unmarshal(w.Body.Bytes(), &got)
+		if got.Error.Code != CodeReadOnly {
+			t.Errorf("%s: %d %s", c.url, w.Code, w.Body)
+		}
+	}
+}

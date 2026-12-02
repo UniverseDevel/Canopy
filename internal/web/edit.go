@@ -43,6 +43,13 @@ func (s *Server) editClient(w http.ResponseWriter, r *http.Request) (*k8s.Client
 		writeErr(w, apperr.New(apperr.ClassUsage, apperr.CodeUsage, "kind, namespace and name are required"), 0)
 		return nil, nil
 	}
+	// a server-side dry run changes nothing; pause has none
+	if !req.DryRun {
+		if err := s.writable(req.Options); err != nil {
+			writeErr(w, err, 0)
+			return nil, nil
+		}
+	}
 	cl, err := s.svc.Operator(s.opts(req.Options))
 	if err != nil {
 		writeErr(w, err, 0)

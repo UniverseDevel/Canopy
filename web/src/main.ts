@@ -704,7 +704,7 @@ async function loadCluster(): Promise<string> {
     if (seq !== clusterSeq) return ""; // a newer load is under way
     clusterLoaded = true;
     clusterContext = r.context;
-    clusterInfo.textContent = `${r.context} · ${r.devices.length} Device${r.devices.length === 1 ? "" : "s"}`;
+    clusterInfo.textContent = `${r.context} · ${r.devices.length} Device${r.devices.length === 1 ? "" : "s"}${opProfiles.find((p) => p.name === profile)?.readOnly ? " · read-only" : ""}`;
     // every cluster's Devices are replaced by this one's
     const old = new Map(devices.filter((d) => d.k8s).map((d) => [d.key, d]));
     for (const k of old.keys()) devices.splice(devices.findIndex((d) => d.key === k), 1);
@@ -754,24 +754,36 @@ async function clusterSettings(adding = false) {
   const st: OpOptions = editing ?? (adding ? {} : opSettings);
   const name = h("input", { value: editing?.name ?? "", placeholder: adding ? "a name, e.g. lab-2" : "default" });
   const kc = h("input", { value: st.kubeconfig ?? "", placeholder: d.kubeconfig || "~/.kube/config" });
-  const cx = h("select", {}) as HTMLSelectElement;
+  // a kubeconfig can hold hundreds of contexts: type to filter them
+  const cxList = h("datalist", { id: "cluster-contexts" });
+  const cx = h("input", { list: "cluster-contexts", value: st.context ?? "", spellcheck: "false", autocomplete: "off" }) as HTMLInputElement;
+  const cxNote = h("div", { class: "muted small" });
   const infoErr = h("p", { class: "err small" });
-  const fillContexts = (i: typeof info, want: string) => {
-    clear(cx);
-    cx.append(h("option", { value: "" }, `current (${i?.current ?? "?"})`), ...(i?.contexts ?? []).map((c) => h("option", { value: c }, c)));
-    if (want && !(i?.contexts ?? []).includes(want)) cx.append(h("option", { value: want }, want + " (not in the kubeconfig)"));
-    cx.value = want;
-    infoErr.textContent = i?.error ?? "";
+  let known: string[] = [];
+  const checkContext = () => {
+    const v = cx.value.trim();
+    cxNote.textContent = !v ? "" : known.length && !known.includes(v) ? "not a context in this kubeconfig" : "";
+    cxNote.className = cxNote.textContent ? "err small" : "muted small";
   };
-  fillContexts(info, st.context ?? "");
+  const fillContexts = (i: typeof info) => {
+    known = i?.contexts ?? [];
+    clear(cxList);
+    cxList.append(...known.map((c) => h("option", { value: c })));
+    cx.placeholder = `${i?.current ? `current (${i.current})` : "no current context"} · ${known.length} context${known.length === 1 ? "" : "s"}, type to filter`;
+    infoErr.textContent = i?.error ?? "";
+    checkContext();
+  };
+  fillContexts(info);
+  cx.addEventListener("input", checkContext);
   // another kubeconfig: its contexts
   kc.addEventListener("change", async () => {
-    try { fillContexts(await opApi.info({ kubeconfig: kc.value.trim() || undefined, profile: forProfile }), cx.value); }
+    try { fillContexts(await opApi.info({ kubeconfig: kc.value.trim() || undefined, profile: forProfile })); }
     catch (e) { infoErr.textContent = errText(e); }
   });
   const j = h("input", { value: (st.jumps ?? []).join(", "), placeholder: (d.jumps ?? []).join(", ") || "user@jump:22 (optional)" });
   const id = h("input", { value: (st.identityFiles ?? [])[0] ?? "", placeholder: (d.identityFiles ?? [])[0] || "key file (optional)" });
   const direct = h("input", { type: "checkbox", checked: !!st.direct });
+  const readOnly = h("input", { type: "checkbox", checked: !!(st as OpProfile).readOnly });
   const syncDirect = () => {
     j.disabled = id.disabled = direct.checked;
     j.placeholder = direct.checked ? "none: devices are reached directly" : (d.jumps ?? []).join(", ") || "user@jump:22 (optional)";
@@ -781,10 +793,11 @@ async function clusterSettings(adding = false) {
   const nameErr = h("p", { class: "err small" });
   const profileOf = (): OpProfile => ({
     name: name.value.trim() || (adding ? "" : "default"),
-    kubeconfig: kc.value.trim() || undefined, context: cx.value || undefined,
+    kubeconfig: kc.value.trim() || undefined, context: cx.value.trim() || undefined,
     jumps: direct.checked ? [] : j.value.split(",").map((s) => s.trim()).filter(Boolean),
     identityFiles: direct.checked || !id.value.trim() ? [] : [id.value.trim()],
     direct: direct.checked || undefined,
+    readOnly: readOnly.checked || undefined,
   });
   // the name must be usable and not another cluster's
   const badName = (v: string) => {
@@ -801,9 +814,11 @@ async function clusterSettings(adding = false) {
       ...(editing ? [{ label: "Remove this cluster", value: "delete", danger: true }] : [])];
   const r = await modal(adding ? "Add a cluster" : `Cluster settings${editing ? ": " + editing.name : ""}`, h("div", { class: "form" },
     h("p", { class: "muted small" }, "Canopy reads network-operator's Devices from this cluster and connects to them as the operator does (address, credentials and CA from the Device's Secrets). Device addresses are often only reachable from the cluster network; give a jump host for that. Empty fields use the defaults Canopy was started with. Each cluster is kept by name in Canopy's config folder (operator.json); switch between them in the side panel."),
-    h("div", { class: "form-grid" }, field("Name", name), field("Kubeconfig", kc), field("Context", cx), field(withHelp("SSH jump hosts to devices", "jump"), j), field("SSH key file", id)),
+    h("div", { class: "form-grid" }, field("Name", name), field("Kubeconfig", kc), field("Context", h("div", {}, cx, cxList, cxNote)), field(withHelp("SSH jump hosts to devices", "jump"), j), field("SSH key file", id)),
     h("label", { class: "check" }, direct, " Connect to devices directly, without a jump host",
       d.jumps?.length ? h("span", { class: "muted small" }, ` (instead of ${d.jumps.join(", ")}, which Canopy was started with)`) : null),
+    h("label", { class: "check" }, readOnly, " Read-only: Canopy changes nothing on this cluster or its devices",
+      h("span", { class: "muted small" }, " (pause, samples, edits and gNMI Set are refused; for shared or production clusters)")),
     infoErr, nameErr),
     buttons, { keepOpen: (v) => { nameErr.textContent = badName(v); return !!nameErr.textContent; } });
   if (!r) return;

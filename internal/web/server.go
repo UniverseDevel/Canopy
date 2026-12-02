@@ -619,6 +619,15 @@ func (s *Server) set(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err, 0)
 		return
 	}
+	// a device of a read-only cluster gets nothing sent (a preview is fine)
+	if req.Confirm && !req.DryRun {
+		if sess, err := s.svc.Session(req.Session); err == nil && sess.Device != nil {
+			if err := s.writable(app.OperatorOptions{Profile: sess.Device.Profile}); err != nil {
+				writeErr(w, err, 0)
+				return
+			}
+		}
+	}
 	start := time.Now()
 	out, err := s.svc.Set(r.Context(), req.Session, req.Request, req.SetOptions)
 	if out != nil && (out.Sent || (err != nil && req.Confirm && !req.DryRun)) {

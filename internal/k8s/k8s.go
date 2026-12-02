@@ -6,6 +6,7 @@ package k8s
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,6 +105,9 @@ func New(o Options) (*Client, error) {
 	if o.Context != "" {
 		c.Context = o.Context
 	}
+	if err := useExecAuth(rc, c.Context, o.Kubeconfig); err != nil {
+		return nil, k8sErr(err)
+	}
 	if c.dyn, err = dynamic.NewForConfig(rc); err != nil {
 		return nil, apperr.Wrap(apperr.ClassConnection, apperr.CodeUnreachable, err)
 	}
@@ -117,6 +121,9 @@ func New(o Options) (*Client, error) {
 func k8sErr(err error) error {
 	if err == nil {
 		return nil
+	}
+	if le := (*LoginError)(nil); errors.As(err, &le) {
+		return loginErr(le)
 	}
 	e := fmt.Errorf("kubernetes: %w", err)
 	switch {
@@ -203,6 +210,9 @@ func ToDevice(u *unstructured.Unstructured) Device {
 // Devices lists Device CRs (all namespaces when ns is empty).
 func (c *Client) Devices(ctx context.Context, ns string) ([]Device, error) {
 	l, err := c.dyn.Resource(deviceGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, noDevicesErr(c.Context, err)
+	}
 	if err != nil {
 		return nil, k8sErr(err)
 	}
@@ -212,6 +222,18 @@ func (c *Client) Devices(ctx context.Context, ns string) ([]Device, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Namespace+"/"+out[i].Name < out[j].Namespace+"/"+out[j].Name })
 	return out, nil
+}
+
+// noDevicesErr: the cluster doesn't serve network-operator's Devices (a
+// listing of an existing resource is never "not found", even in a namespace
+// that doesn't exist).
+func noDevicesErr(context string, err error) error {
+	if context == "" {
+		context = "(current)"
+	}
+	return apperr.Wrap(apperr.ClassUsage, apperr.CodeNotFound,
+		fmt.Errorf("context %s has no network-operator Devices: the cluster doesn't serve %s (%w)", context, deviceGVR.Resource+"."+Group, err)).
+		WithHint("choose the context of the cluster where network-operator's resources are, in ⚙ (with Gardener, the shoot cluster, not the seed that runs the controller)")
 }
 
 // Device returns one Device.

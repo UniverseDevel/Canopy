@@ -30,6 +30,9 @@ type opSettings struct {
 	// Direct: reach devices without a jump host, even when 'canopy ui' was
 	// started with --operator-jump (an empty Jumps falls back to that).
 	Direct bool `json:"direct,omitempty"`
+	// ReadOnly: Canopy changes nothing on this cluster or its devices (a
+	// shared or production cluster); the server refuses every write.
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 // opProfile is one cluster.
@@ -108,7 +111,7 @@ func normalize(c opConfig) opConfig {
 }
 
 func emptySettings(o opSettings) bool {
-	return o.Kubeconfig == "" && o.Context == "" && len(o.Jumps) == 0 && len(o.IdentityFiles) == 0 && !o.Direct
+	return o.Kubeconfig == "" && o.Context == "" && len(o.Jumps) == 0 && len(o.IdentityFiles) == 0 && !o.Direct && !o.ReadOnly
 }
 
 func (c opConfig) profile(name string) int {

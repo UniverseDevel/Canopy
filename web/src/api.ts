@@ -206,7 +206,7 @@ export interface RepoInfo { current?: string; recent: string[]; inUse?: string; 
 
 export interface OpOptions { kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; operatorRepo?: string; timeoutSec?: number; direct?: boolean; profile?: string }
 // A cluster: a named set of cluster settings (operator.json); one is active.
-export interface OpProfile { name: string; kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; direct?: boolean }
+export interface OpProfile { name: string; kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; direct?: boolean; readOnly?: boolean }
 export interface OpConfig { active?: string; profiles?: OpProfile[] }
 export interface Condition { type: string; status: string; reason?: string; message?: string }
 export interface K8sDevice { namespace: string; name: string; labels?: Record<string, string>; provider: string; address: string; phase?: string; paused: boolean; ready: string; conditions: Condition[]; tls: boolean; hostname?: string; manufacturer?: string; model?: string; firmware?: string }

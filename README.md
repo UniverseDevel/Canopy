@@ -86,7 +86,10 @@ In the UI:
   clusters can be set up, each by name with its own kubeconfig, context and jump hosts,
   and switched in the side panel; they're kept in Canopy's config folder
   (`operator.json`), and the browser remembers each cluster's view (selected Device,
-  Topology namespace, labels, layer) separately.
+  Topology namespace, labels, layer) separately. A cluster can be marked **read-only**:
+  the server then refuses every change to it and its devices. Kubeconfigs that sign in
+  through an exec plugin (kubelogin) work; an expired login fails after 20 seconds with
+  the command to sign in again instead of hanging.
 - A **?** next to each part explains what it is, how to use it, and what it works
   with; the **?** at the top left lists every topic on one page.
 - **Paths are module-qualified** where the module changes
