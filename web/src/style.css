@@ -780,3 +780,7 @@ tr.muted td { color: var(--muted); }
 .trace-path.tc3 { stroke: #2f9e6e; } .trace-dot.tc3 { fill: #2f9e6e; } .swatch.tc3 { background: #2f9e6e; }
 .trace-path.tc4 { stroke: #c0612b; } .trace-dot.tc4 { fill: #c0612b; } .swatch.tc4 { background: #c0612b; }
 .trace-path.tc5 { stroke: #d9534f; } .trace-dot.tc5 { fill: #d9534f; } .swatch.tc5 { background: #d9534f; }
+/* NetOp while another cluster loads: covered, the old list dimmed and inert */
+.op-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
+.op-wrap[hidden] { display: none; }
+.devices.cluster.stale, .cluster-tools.stale { opacity: .35; pointer-events: none; }

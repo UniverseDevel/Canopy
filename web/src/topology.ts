@@ -122,7 +122,8 @@ export function topologyTab(ctx: TopoContext) {
   let revision = "", revNs = ""; // the server's watch revision of the graph shown
   let changed = new Map<string, number>(); // element key -> time it changed
   const recent: { time: Date; text: string; key: string }[] = [];
-  let loading = false;
+  // the load under way, and which cluster it is for (profileChanged moves on)
+  let inflight: Promise<void> | null = null, inflightGen = -1, gen = 0;
   let timer = 0;
   let view = { x: 0, y: 0, k: 1 };
   let fitted = false;
@@ -335,14 +336,21 @@ export function topologyTab(ctx: TopoContext) {
   function applyView() { layer.setAttribute("transform", `translate(${view.x},${view.y}) scale(${view.k})`); }
 
   // ----- data -----
-  async function load() {
-    if (loading) return;
-    loading = true;
+  function load(): Promise<void> {
+    // one at a time per cluster; one for a cluster no longer shown is dropped
+    if (inflight && inflightGen === gen) return inflight;
+    const my = gen;
+    inflightGen = my;
+    inflight = loadNow(my);
+    return inflight;
+  }
+  async function loadNow(my: number) {
     if (!graph) status.textContent = "Loading…";
     status.classList.add("busy");
     try {
       // the server answers "unchanged" when its watch saw no change since our revision
       const r = await opApi.topology(ctx.options(), nsSel.value, graph && revNs === nsSel.value ? revision : "");
+      if (my !== gen) return; // another cluster since
       revision = r.revision;
       revNs = nsSel.value;
       context = r.context;
@@ -360,13 +368,16 @@ export function topologyTab(ctx: TopoContext) {
       draw();
       renderSide();
     } catch (e) {
+      if (my !== gen) return;
       status.textContent = "";
       if (!graph) { empty.hidden = false; empty.textContent = errText(e); canvas.hidden = true; }
       else toast("Topology: " + errText(e), "err");
     } finally {
-      loading = false;
-      status.classList.remove("busy");
-      schedule();
+      if (inflightGen === my) {
+        inflight = null;
+        status.classList.remove("busy");
+        schedule();
+      }
     }
   }
 
@@ -2441,7 +2452,15 @@ export function topologyTab(ctx: TopoContext) {
     refresh() { if (!graph) load(); else { draw(); schedule(); } },
     // another cluster profile: forget this cluster's graph, take that one's
     // saved view, and load it when shown
-    profileChanged() {
+    profileChanged(): Promise<void> {
+      gen++;
+      inflight = null;
+      clearTimeout(timer);
+      // the old cluster's drawing goes at once
+      clear(layer);
+      canvas.hidden = true;
+      empty.hidden = false;
+      empty.textContent = "Loading…";
       graph = null; context = ""; sel = { t: "cluster" }; fingerprints = null; revision = ""; revNs = "";
       changed = new Map(); recent.length = 0; trace = null; pick = null; showPick(); fitted = false; openCrowds = new Set();
       groupKey.value = store.get("groupKey", ""); roleKey.value = store.get("roleKey", ROLE_KEY); bgwKey.value = store.get("bgwKey", "");
@@ -2456,7 +2475,9 @@ export function topologyTab(ctx: TopoContext) {
       vniSel.append(h("option", { value: "" }, "all VNIs"));
       clear(keyList);
       status.textContent = "";
-      if (el.isConnected && !el.closest("[hidden]")) load();
+      clear(side);
+      sideKey = "";
+      return el.isConnected && !el.closest("[hidden]") ? load() : Promise.resolve();
     },
     // a Device picked in the cluster list: select it here too (when drawn)
     showDevice(namespace: string, name: string) {

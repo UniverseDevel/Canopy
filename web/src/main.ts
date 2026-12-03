@@ -275,7 +275,7 @@ function setWorkspace(w: Workspace) {
     wsSwitch.append(h("button", { class: x === w ? "active" : "", title: x === "devices" ? "Your devices: schema, data, snapshots" : "NetOp: a cluster's network-operator Devices: resources, samples, verify, fixtures", onclick: () => setWorkspace(x) }, label));
   }
   devSection.hidden = mainEl.hidden = w !== "devices";
-  clusterSection.hidden = opMain.hidden = w !== "operator";
+  clusterSection.hidden = opWrap.hidden = w !== "operator";
   activeLabel.hidden = w !== "devices";
   opLabel.hidden = w !== "operator";
   showTab(w === "operator" ? activeOpTab : activeTab);
@@ -340,6 +340,18 @@ async function whileLoading<T>(text: string, fn: () => Promise<T>): Promise<T> {
 }
 const mainEl = h("main", {}, leftPane, splitL, centerPane, splitR, rightPane, loadingOverlay);
 const opMain = h("section", { class: "op-main" }, opTabBar, ...opTabs.map((t) => tabBodies[t]));
+// Covers the NetOp workspace while another cluster loads, so the previous
+// cluster's resources and drawing aren't mistaken for (or used as) the new
+// one's. The cluster picker stays usable: picking again supersedes.
+const opLoadingText = h("div", { class: "loading-text" });
+const opLoading = h("div", { class: "loading-overlay", hidden: true, role: "status", "aria-live": "polite" }, h("div", { class: "spinner" }), opLoadingText);
+const opWrap = h("div", { class: "op-wrap" }, opMain, opLoading);
+function opBusy(text: string | null) {
+  opLoading.hidden = text === null;
+  opLoadingText.textContent = text ?? "";
+  clusterList.classList.toggle("stale", text !== null);
+  clusterTools.classList.toggle("stale", text !== null);
+}
 const opLabel = h("div", { class: "muted small active-label" }, "NetOp");
 let clusterContext = "";
 function updateOpLabel() {
@@ -382,7 +394,7 @@ function mount() {
     devicePanel,
     h("div", { class: "workspace" },
       h("header", {}, activeLabel, opLabel),
-      mainEl, opMain,
+      mainEl, opWrap,
       consoleUI.el,
       footer));
   setupSplitters();
@@ -635,20 +647,33 @@ function renderProfiles() {
 // switchProfile makes another cluster the active one and shows it.
 async function switchProfile(name: string) {
   if (name === activeProfile) return;
+  const seq = ++shownSeq;
+  opBusy(`Loading ${name}…`);
   try {
     const c = await opApi.selectProfile(name);
+    if (seq !== shownSeq) return; // picked another meanwhile
     applyConfig(c.active, c.profiles);
-  } catch (e) { toast(errText(e), "err"); renderProfiles(); return; }
+  } catch (e) {
+    if (seq === shownSeq) { opBusy(null); toast(errText(e), "err"); renderProfiles(); }
+    return;
+  }
   profileShown();
 }
 
 // profileShown: the active profile changed; everything showing a cluster
-// follows (the list, the selected Device, the Topology).
-function profileShown() {
+// follows (the list, the selected Device, the Topology), covered until the
+// list and the Topology (when shown) have loaded.
+let shownSeq = 0;
+async function profileShown() {
+  const seq = ++shownSeq;
+  opBusy(`Loading ${activeProfile || "the cluster"}…`);
   selectedClusterKey = store.get("cluster.selected");
   clusterFilter.value = "";
-  topoTab.profileChanged();
-  loadCluster();
+  try {
+    await Promise.all([topoTab.profileChanged(), loadCluster()]);
+  } finally {
+    if (seq === shownSeq) opBusy(null);
+  }
 }
 
 // pickFolder opens the system's folder dialog (on this computer) and returns
