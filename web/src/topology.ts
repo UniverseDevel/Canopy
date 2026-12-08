@@ -11,7 +11,7 @@ import { append, clear, h, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
 import { stringify } from "./json";
-import { shortProvider } from "./operator";
+import { nonNativeProvider, platformOf, shortProvider, VENDOR_LABEL, type Platform } from "./operator";
 
 export interface TopoContext {
   options(): OpOptions;
@@ -110,7 +110,9 @@ type Sel = { t: "cluster" } | { t: "device"; id: string } | { t: "port"; dev: st
 interface Tunnel { id: string; a: string; b: string; vnis: number[]; state: string; kind: string }
 
 // geometry
-const PW = 38, PH = 16, PORT_W = 32, BOX_MIN = 170, BOX_H = 62, ROW_GAP = 120, COL_GAP = 90, GROUP_PAD = 24, HOST_GAP = 70;
+// group name tabs: height and font size at zoom 1, smallest text height on screen
+const TAB_H = 28, TAB_FONT = 17, TAB_MIN_PX = 14;
+const PW = 38, PH = 16, PORT_W = 32, BOX_MIN = 170, BOX_H = 62, GBOX_H = 76, ROW_GAP = 120, COL_GAP = 90, GROUP_PAD = 24, HOST_GAP = 70;
 
 interface Placed { x: number; y: number; w: number; h: number }
 
@@ -222,7 +224,12 @@ export function topologyTab(ctx: TopoContext) {
     if (!graph || canvas.hidden || !layer.childNodes.length) { toast("Nothing drawn yet", "err"); return; }
     try {
       const bg = getComputedStyle(canvas.parentElement ?? canvas).backgroundColor || "#ffffff"; // the drawing area's, in the current theme
+      // the file is drawn at zoom 1: group name tabs at their normal size
+      const tabs = [...layer.querySelectorAll<SVGGElement>(".topo-group-tab")];
+      const kept = tabs.map((t) => t.getAttribute("transform"));
+      tabs.forEach((t) => t.removeAttribute("transform"));
       const p = picture(svg, layer, bg);
+      tabs.forEach((t, i) => { if (kept[i]) t.setAttribute("transform", kept[i]!); });
       const name = fileName("topology", context, nsSel.value, layer_(), layer_() === "overlay" && vniSel.value ? "vni" + vniSel.value : "",
         new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")) + "." + kind;
       save(kind === "svg" ? new Blob([p.svg], { type: "image/svg+xml" }) : await png(p), name);
@@ -242,6 +249,12 @@ export function topologyTab(ctx: TopoContext) {
   const legend = h("div", { class: "topo-legend small" });
   function renderLegend() {
     clear(legend);
+    // the platforms in view, each with its colour and how many devices run it
+    const plats = new Map<string, { pl: Platform; n: number }>();
+    for (const d of graph?.devices ?? []) { const pl = platformOf(d); const e = plats.get(pl.label) ?? plats.set(pl.label, { pl, n: 0 }).get(pl.label)!; e.n++; }
+    if (plats.size) append(legend, ...[...plats.values()].sort((a, b) => b.n - a.n || a.pl.label.localeCompare(b.pl.label))
+      .map(({ pl, n }) => h("span", { class: "plat-key", title: `${n} device${n === 1 ? "" : "s"}: ${platTitle(pl)}` }, h("i", { class: `plat plat-${pl.key}` + (pl.guessed ? " guessed" : "") }), `${pl.label} (${n})`)),
+      h("span", { class: "legend-sep" }));
     const ports = [
       h("span", { title: "Interface operationally up" }, h("i", { class: "pt pt-up" }), "up"),
       h("span", { title: "Interface operationally down" }, h("i", { class: "pt pt-down" }), "down"),
@@ -323,7 +336,7 @@ export function topologyTab(ctx: TopoContext) {
     if (!pick || drag?.moved) return;
     const t = e.target as Element;
     const k = t.closest("[data-pick]")?.getAttribute("data-pick") ?? "";
-    if (k.startsWith("c:") || (!k && t.closest(".topo-gnode, .topo-group-label.toggle"))) return;
+    if (k.startsWith("c:") || (!k && t.closest(".topo-gnode, .topo-group-label.toggle, .topo-group-tab"))) return;
     e.stopPropagation();
     if (k) pickAt(k);
     else if (!t.closest(".topo-dev, .topo-port, .topo-link, .topo-over > *")) stopPicking();
@@ -333,7 +346,17 @@ export function topologyTab(ctx: TopoContext) {
     stopPicking();
   });
 
-  function applyView() { layer.setAttribute("transform", `translate(${view.x},${view.y}) scale(${view.k})`); }
+  function applyView() {
+    layer.setAttribute("transform", `translate(${view.x},${view.y}) scale(${view.k})`);
+    layer.querySelectorAll<SVGGElement>(".topo-group-tab").forEach(tabScale);
+  }
+  // tabScale enlarges a group name tab, from its anchor (bottom left), so its
+  // text stays at least TAB_MIN_PX tall on screen
+  function tabScale(t: SVGGElement) {
+    const f = Math.max(1, TAB_MIN_PX / (TAB_FONT * view.k)), x = t.dataset.ax, y = t.dataset.ay;
+    if (f === 1) t.removeAttribute("transform");
+    else t.setAttribute("transform", `translate(${x},${y}) scale(${f}) translate(${-Number(x)},${-Number(y)})`);
+  }
 
   // ----- data -----
   function load(): Promise<void> {
@@ -665,15 +688,15 @@ export function topologyTab(ctx: TopoContext) {
     const anchorSides = new Map<string, Set<number>>();
     for (const [a, b] of portless) for (const [me, o] of [[a, b], [b, a]]) if (devById.has(me)) (anchorSides.get(me) ?? anchorSides.set(me, new Set()).get(me)!).add(sideTo(me, o));
     const anchors = (d: TopoDevice, side: number) => (anchorSides.get(d.id)?.has(side) ? 1 : 0);
-    const subText = (d: TopoDevice) => [isBgw(d) ? "BGW" : label(d, rk), d.model || shortProvider(d.provider ?? "")].filter(Boolean).join(" · ");
+    const subText = (d: TopoDevice) => [isBgw(d) ? "BGW" : label(d, rk), d.model].filter(Boolean).join(" · ");
     const linesOf = new Map(g.devices.map((d) => [d.id, cardLines(d, linkedPorts)]));
     const keyW = (d: TopoDevice) => Math.max(0, ...linesOf.get(d.id)!.filter((l) => l.v).map((l) => l.k.length));
     const textW = (d: TopoDevice) => {
       const kw = keyW(d);
       const line = Math.max(0, ...linesOf.get(d.id)!.map((l) => (l.v ? kw + 2 + l.v.length : l.k.length)));
-      return 28 + Math.max((d.name.length + 3) * 7.4, subText(d).length * CH, line * CH) + (lr ? 24 : 0);
+      return 28 + Math.max((d.name.length + 3) * 7.4 + tagW(platformOf(d)) + 8, subText(d).length * CH, provText(d).length * CH, line * CH) + (lr ? 24 : 0);
     };
-    const linesH = (d: TopoDevice) => 50 + linesOf.get(d.id)!.length * LINE_H + 8;
+    const linesH = (d: TopoDevice) => 50 + LINE_H + linesOf.get(d.id)!.length * LINE_H + 8;
     const sideCount = (d: TopoDevice) => {
       const ps = portsOf(d); const lo = ps.filter((pt) => towardLower(d, pt.name)).length;
       return Math.max(lo + anchors(d, -1), ps.length - lo + bundlesOf(d).length + anchors(d, 1));
@@ -717,11 +740,11 @@ export function topologyTab(ctx: TopoContext) {
         const hostsHere = [...hostOf].filter(([, ds]) => ds.some((d) => devs.some((x) => x.id === d))).map(([e]) => e);
         if (collapsed.has(gn)) {
           const t = Math.min(...devs.map(tierOf));
-          const box = { x: x + GROUP_PAD, y: tierY(t), w: 230, h: BOX_H };
+          const box = { x: x + GROUP_PAD, y: tierY(t), w: 230, h: GBOX_H };
           pos.set("grp:" + gn, box);
           for (const d of devs) { pos.set(d.id, box); devGroup.set(d.id, gi); hiddenIn.set(d.id, gn); }
           for (const e of hostsHere) { pos.set(e, box); hiddenIn.set(e, gn); }
-          groupBox.push({ name: gn, x, y: box.y - 40, w: box.w + GROUP_PAD * 2, h: BOX_H + 70 });
+          groupBox.push({ name: gn, x, y: box.y - 40, w: box.w + GROUP_PAD * 2, h: GBOX_H + 70 });
           x += box.w + GROUP_PAD * 2 + COL_GAP;
           placeBetween(gi);
           return;
@@ -800,7 +823,7 @@ export function topologyTab(ctx: TopoContext) {
         const top = y, start = y + (gk ? 40 : 0);
         const tmin = Math.min(...devs.map(tierOf));
         if (collapsed.has(gn)) {
-          const box = { x: tierX(tmin), y: start, w: CARD_W, h: BOX_H };
+          const box = { x: tierX(tmin), y: start, w: CARD_W, h: GBOX_H };
           pos.set("grp:" + gn, box);
           for (const d of devs) { pos.set(d.id, box); devGroup.set(d.id, gi); hiddenIn.set(d.id, gn); }
           for (const e of hostsHere) { pos.set(e, box); hiddenIn.set(e, gn); }
@@ -888,7 +911,14 @@ export function topologyTab(ctx: TopoContext) {
     for (const gb of groupBox) {
       if (!gk) continue;
       const closed = collapsed.has(gb.name);
-      const label = s("text", { class: "topo-group-label toggle", x: gb.x + 12, y: gb.y + 20 }, s("title", {}, closed ? "Expand this group" : "Collapse this group into one box"), `${closed ? "▸" : "▾"} ${gb.name}`);
+      // the group's name on a tab sitting on its top left corner; applyView keeps
+      // it readable when zoomed out (it grows upwards, away from the cards)
+      const text = `${closed ? "▸" : "▾"} ${gb.name}`;
+      const tabW = text.length * 11 + 24, ty = gb.y + 1;
+      const label = s("g", { class: "topo-group-tab toggle", "data-ax": gb.x, "data-ay": ty }, s("title", {}, closed ? "Expand this group" : "Collapse this group into one box"),
+        s("path", { d: `M${gb.x} ${ty} V${ty - TAB_H + 8} Q${gb.x} ${ty - TAB_H} ${gb.x + 8} ${ty - TAB_H} H${gb.x + tabW - 8} Q${gb.x + tabW} ${ty - TAB_H} ${gb.x + tabW} ${ty - TAB_H + 8} V${ty} Z` }),
+        s("text", { class: "topo-group-name", x: gb.x + 12, y: ty - 8 }, text));
+      tabScale(label);
       label.addEventListener("click", clicked(() => toggleGroup(gb.name)));
       layer.append(s("rect", { class: "topo-group", x: gb.x, y: gb.y, width: gb.w, height: gb.h, rx: 10 }), label);
       if (closed) {
@@ -902,6 +932,19 @@ export function topologyTab(ctx: TopoContext) {
           s("rect", { class: "topo-box", x: p.x, y: p.y, width: p.w, height: p.h, rx: 6 }),
           s("text", { class: "topo-name", x: p.x + 12, y: p.y + 24 }, `▸ ${gb.name}`),
           s("text", { class: "topo-sub", x: p.x + 12, y: p.y + 44 }, `${devs.length} devices · ${ready} ready${drift ? ` · ${drift} drift` : ""}`));
+        // the platforms inside: a count per platform, the top bar split between their colours
+        const plats = new Map<string, { pl: Platform; n: number }>();
+        for (const d of devs) { const pl = platformOf(d); const e = plats.get(pl.label) ?? plats.set(pl.label, { pl, n: 0 }).get(pl.label)!; e.n++; }
+        const ps = [...plats.values()].sort((a, b) => b.n - a.n || a.pl.label.localeCompare(b.pl.label));
+        let bx = p.x;
+        for (const { pl, n } of ps) {
+          const w = (p.w * n) / devs.length;
+          node.append(platBar(pl.key, bx, p.y, w, p.x, p.w));
+          bx += w;
+        }
+        node.append(s("text", { class: "topo-sub", x: p.x + 12, y: p.y + 60 },
+          s("title", {}, ps.map(({ pl, n }) => `${n} × ${pl.label}`).join("\n")),
+          clip(ps.map(({ pl, n }) => `${n} ${pl.os || pl.vendor || "?"}`).join(" · "), Math.floor((p.w - 24) / CH))));
         node.addEventListener("click", clicked(() => toggleGroup(gb.name)));
         layer.append(node);
       }
@@ -941,10 +984,12 @@ export function topologyTab(ctx: TopoContext) {
         s("rect", { class: "topo-box" + (isBgw(d) ? " bgw" : ""), x: p.x, y: p.y, width: p.w, height: p.h, rx: 6 }),
         s("circle", { class: "topo-ready " + (d.ready === "True" ? "ok" : d.ready === "False" ? "err" : "unk"), cx: tx, cy: p.y + 18, r: 4 }),
         s("text", { class: "topo-name", x: tx + 10, y: p.y + 22 }, d.name + (d.paused ? " ⏸" : "")),
-        s("text", { class: "topo-sub", x: tx, y: p.y + 38 }, subText(d)));
+        s("text", { class: "topo-sub", x: tx, y: p.y + 38 }, subText(d)),
+        provLine(d, tx, p.y + 38 + LINE_H));
+      platTag(gEl, platformOf(d), p);
       const kw = keyW(d);
       linesOf.get(d.id)!.forEach((l, i) => {
-        const yy = p.y + 56 + i * LINE_H;
+        const yy = p.y + 56 + LINE_H + i * LINE_H;
         gEl.append(s("text", { class: "topo-sub" + (lay === "physical" ? "" : " layer-sub"), x: tx, y: yy }, l.k));
         if (l.v) gEl.append(s("text", { class: "topo-addr", x: tx + (kw + 2) * CH, y: yy }, l.v));
       });
@@ -1592,6 +1637,7 @@ export function topologyTab(ctx: TopoContext) {
   }
 
   function deviceView(d: TopoDevice): Child[] {
+    const pl = platformOf(d);
     const used = d.ports.filter((p) => p.iface || linksOf(d.id, p.name).length);
     const byCat = new Map<string, TopoResource[]>();
     for (const id of d.resources) { const r = resById(id); if (r) (byCat.get(r.category) ?? byCat.set(r.category, []).get(r.category)!).push(r); }
@@ -1600,8 +1646,14 @@ export function topologyTab(ctx: TopoContext) {
       h("div", { class: "row topo-controls" }, h("button", { class: "small", title: "Select this Device in the cluster list and show its Resources tab (Verify against the device is there)", onclick: () => ctx.openDevice(d.namespace, d.name) }, "Open in Resources"),
         h("button", { class: "small", title: "Edit the Device's spec as YAML, dry run, then apply", onclick: () => editSpec(devRef(d), undefined, d.id) }, "Edit spec…"),
         h("button", { class: "small", title: d.paused ? "Let the operator reconcile the Device again" : "Stop the operator from reconciling the Device and everything on it", onclick: () => pause(devRef(d), !d.paused) }, d.paused ? "Resume…" : "Pause…")),
-      kv([["Namespace", d.namespace], ["Hostname", d.hostname ?? ""], ["Model", [d.manufacturer, d.model].filter(Boolean).join(" ")], ["Firmware", d.firmware ?? ""],
-        ["Serial", d.serial ?? ""], ["Provider", d.provider ? shortProvider(d.provider) : ""], ["Address", d.address ?? ""], ["Phase", d.phase ?? ""],
+      kv([["Namespace", d.namespace], ["Hostname", d.hostname ?? ""],
+        ["Vendor", pl.vendor ? h("span", { title: pl.guessed ? `From the ${VENDOR_LABEL} label: the device reported nothing yet` : "The manufacturer the device reports" }, pl.vendor + (pl.guessed ? " (label)" : "")) : ""],
+        ["Platform", h("span", { class: `plat-pill plat-${pl.key}` + (pl.guessed ? " guessed" : ""), title: platTitle(pl) }, pl.label)],
+        ["Model", d.model ?? ""], ["Firmware", d.firmware ?? ""],
+        ["Serial", d.serial ?? ""],
+        ["Provider", d.provider ? h("span", { title: d.provider }, shortProvider(d.provider),
+          nonNativeProvider(pl, d.provider) ? h("span", { class: "topo-prov nonnative" }, ` (not the ${pl.os} provider)`) : null) : ""],
+        ["Address", d.address ?? ""], ["Phase", d.phase ?? ""],
         ["Ports", d.portSummary ?? `${d.ports.length}`],
         ["Labels", Object.keys(d.labels ?? {}).length ? h("div", { class: "small mono" }, ...Object.entries(d.labels!).map(([k, v]) => h("div", {}, `${k}=${v}`))) : ""]]),
       section(`Ports in use (${used.length} of ${d.ports.length})`, portTable(d, used)),
@@ -2492,3 +2544,38 @@ export function topologyTab(ctx: TopoContext) {
 function portKey(x: string) { x = x.trim().toLowerCase(); if (x.startsWith("ethernet")) x = "eth" + x.slice(8); return x.replace(/-/g, ""); }
 
 function clip(t: string, n: number) { return t.length > n ? t.slice(0, Math.max(1, n - 1)) + "…" : t; }
+
+// ----- platform and provider on a device card -----
+// The tag (top right) and the bar along the top say what the device is (vendor
+// and OS, from what it reports); the provider line says how the operator talks
+// to it. One colour per platform (style.css, .plat-<key>).
+const TAG_CH = 6.2, TAG_H = 15;
+function tagW(pl: Platform) { return pl.label.length * TAG_CH + 12; }
+function platTitle(pl: Platform) {
+  if (!pl.vendor) return "Platform unknown: the Device reports no manufacturer yet and has no vendor label";
+  if (pl.guessed) return `Vendor ${pl.vendor} from the Device's vendor label; the device reported nothing yet`;
+  return pl.os ? `${pl.vendor} ${pl.os}, from the manufacturer and model the device reports` : `${pl.vendor}: model not in Canopy's platform table, OS unknown`;
+}
+function provText(d: TopoDevice) { return d.provider ? `provider: ${shortProvider(d.provider)}` : "provider: ?"; }
+function provLine(d: TopoDevice, x: number, y: number) {
+  const pl = platformOf(d), off = nonNativeProvider(pl, d.provider);
+  return s("text", { class: "topo-sub topo-prov" + (off ? " nonnative" : ""), x, y },
+    s("title", {}, (d.provider ?? "no provider") + (off ? `\nNot the ${pl.os} provider: the operator manages this ${pl.label} device through ${shortProvider(d.provider!)}` : "")),
+    provText(d));
+}
+function platTag(g: SVGGElement, pl: Platform, p: { x: number; y: number; w: number }) {
+  const w = tagW(pl), x = p.x + p.w - w - 8, y = p.y + 8;
+  g.append(platBar(pl.key, p.x, p.y, p.w),
+    s("g", { class: `topo-plat plat-${pl.key}` + (pl.guessed ? " guessed" : "") },
+      s("title", {}, platTitle(pl)),
+      s("rect", { x, y, width: w, height: TAG_H, rx: 3 }),
+      s("text", { x: x + w / 2, y: y + 11, "text-anchor": "middle" }, pl.label)));
+}
+// a band along the card's top edge (card at cx, width cw), from x over w; its ends
+// at the card's corners are rounded like the card
+function platBar(key: string, x: number, y: number, w: number, cx = x, cw = w) {
+  const l = Math.max(x, cx + 1), r = Math.min(x + w, cx + cw - 1), top = y + 1, bot = y + 6;
+  const left = Math.abs(x - cx) < 0.5 ? `M${l} ${bot} Q${l} ${top} ${l + 5} ${top}` : `M${l} ${bot} V${top}`;
+  const right = Math.abs(x + w - cx - cw) < 0.5 ? `H${r - 5} Q${r} ${top} ${r} ${bot}` : `H${r} V${bot}`;
+  return s("path", { class: `topo-platbar plat-${key}`, d: `${left} ${right} Z` });
+}

@@ -588,8 +588,12 @@ tr.muted td { color: var(--muted); }
 .topo-canvas[hidden] { display: none; }
 .topo-svg { cursor: grab; user-select: none; font: 11px system-ui, -apple-system, "Segoe UI", sans-serif; }
 .topo-empty { padding: 16px; }
-.topo-group { fill: none; stroke: var(--line); stroke-dasharray: 5 4; }
+.topo-group { fill: var(--text); fill-opacity: .035; stroke: var(--muted); stroke-opacity: .7; stroke-width: 1.5; stroke-dasharray: 8 4; pointer-events: none; }
 .topo-group-label { fill: var(--muted); font-weight: 600; font-size: 12px; }
+.topo-group-tab { cursor: pointer; }
+.topo-group-tab path { fill: var(--muted); fill-opacity: .28; }
+.topo-group-tab:hover path { fill: var(--accent); fill-opacity: .35; }
+.topo-group-name { fill: var(--text); font-size: 17px; font-weight: 700; letter-spacing: .5px; }
 .topo-dev { cursor: pointer; }
 .topo-box { fill: var(--bg); stroke: var(--muted); stroke-width: 1; }
 .topo-box.bgw { stroke: #c0612b; stroke-width: 2; }
@@ -784,3 +788,26 @@ tr.muted td { color: var(--muted); }
 .op-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
 .op-wrap[hidden] { display: none; }
 .devices.cluster.stale, .cluster-tools.stale { opacity: .35; pointer-events: none; }
+
+/* platform (vendor + OS) of a device: one colour each, light and dark (topology.ts platTag) */
+.plat-cisco-nxos { --pc: #1f6fd1; } .plat-cisco-iosxr { --pc: #0e8c9c; } .plat-cisco-iosxe { --pc: #3d4fb8; }
+.plat-nokia-srl { --pc: #8a3fb8; } .plat-nokia-sros { --pc: #b8408a; }
+.plat-arista-eos { --pc: #8a6a1f; } .plat-juniper-junos { --pc: #4a6a85; }
+.plat-other, .plat-unknown { --pc: #6b7385; }
+@media (prefers-color-scheme: dark) {
+  .plat-cisco-nxos { --pc: #6ea8ff; } .plat-cisco-iosxr { --pc: #3fc1cf; } .plat-cisco-iosxe { --pc: #8c9bff; }
+  .plat-nokia-srl { --pc: #c18cf0; } .plat-nokia-sros { --pc: #f08cc8; }
+  .plat-arista-eos { --pc: #d9b55a; } .plat-juniper-junos { --pc: #93b4d1; }
+  .plat-other, .plat-unknown { --pc: #8c94a5; }
+}
+.topo-platbar { fill: var(--pc); stroke: none; }
+.topo-plat rect { fill: var(--pc); stroke: var(--pc); }
+.topo-plat text { fill: var(--bg); font: 700 9.5px system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing: .4px; }
+.topo-plat.guessed rect { fill: none; stroke-dasharray: 3 2; }
+.topo-plat.guessed text { fill: var(--pc); }
+.topo-prov.nonnative { fill: var(--kind-ll); color: var(--kind-ll); font-weight: 600; }
+.topo-legend i.plat { display: inline-block; width: 12px; height: 10px; border-radius: 2px; background: var(--pc); }
+.topo-legend i.plat.guessed { background: none; border: 1px dashed var(--pc); }
+.topo-legend .legend-sep { width: 1px; align-self: stretch; background: var(--line); }
+.plat-pill { display: inline-block; font: 700 10px system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing: .4px; color: var(--bg); background: var(--pc); border-radius: 3px; padding: 1px 6px; }
+.plat-pill.guessed { background: none; color: var(--pc); border: 1px dashed var(--pc); }

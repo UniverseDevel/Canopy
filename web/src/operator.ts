@@ -29,10 +29,57 @@ export interface OpContext {
   deviceChanged?(): void; // the Device itself changed (paused): reload the cluster list
 }
 
-// shortProvider names a provider by its vendor folder: srlinux.nokia.networking.metal.ironcore.dev → nokia/srlinux
+// shortProvider names a provider by its vendor folder: srlinux.nokia.networking.metal.ironcore.dev → nokia/srlinux;
+// a vendor-neutral one by its name: openconfig.networking.metal.ironcore.dev → openconfig
 export function shortProvider(p: string) {
   const [a, b] = p.split(".");
-  return b && p.includes(".networking.") ? `${b}/${a}` : p;
+  if (!p.includes(".networking.") && b !== "networking") return p;
+  return b === "networking" ? a : `${b}/${a}`;
+}
+
+// Platform is what a device is: its vendor and network OS. It comes from what the
+// device reports (the Device's status manufacturer and model), not from the
+// provider, since one device can be managed through different providers
+// (an SR Linux node through srlinux.nokia or through openconfig).
+export interface Platform {
+  key: string; // CSS suffix (plat-<key>): one colour per platform
+  vendor: string; // as reported, or from the vendor label; "" if unknown
+  os: string; // network OS; "" if the model isn't in the table
+  label: string; // e.g. "CISCO NX-OS", "NOKIA", "?"
+  guessed: boolean; // the device reported nothing yet: vendor from its label
+  native?: string; // the provider folder made for this platform (nx.cisco, …)
+}
+
+// [vendor, model pattern, OS, key, native provider prefix]
+const PLATFORMS: [RegExp, RegExp, string, string, string?][] = [
+  [/cisco/i, /^(n[3579]k|nexus)/i, "NX-OS", "cisco-nxos", "nx.cisco."],
+  [/cisco/i, /^(xrd|xrv|ncs|asr-?9|8\d{3}|cisco ?8\d{3})/i, "IOS-XR", "cisco-iosxr", "iosxr.cisco."],
+  [/cisco/i, /^(c9\d{3}|cat|isr|asr-?1)/i, "IOS-XE", "cisco-iosxe"],
+  [/nokia/i, /^(72[0-9]{2}|7730|ixr|sr ?linux)/i, "SR LINUX", "nokia-srl", "srlinux.nokia."],
+  [/nokia/i, /^(7750|7950|7450|7705|sr-)/i, "SR OS", "nokia-sros"],
+  [/arista/i, /./, "EOS", "arista-eos"],
+  [/juniper/i, /./, "JUNOS", "juniper-junos"],
+];
+
+export const VENDOR_LABEL = "networking.metal.ironcore.dev/vendor";
+
+export function platformOf(d: { manufacturer?: string; model?: string; labels?: Record<string, string> }): Platform {
+  const guessed = !d.manufacturer;
+  const vendor = d.manufacturer || d.labels?.[VENDOR_LABEL] || "";
+  if (!vendor) return { key: "unknown", vendor: "", os: "", label: "?", guessed: true };
+  const V = vendor.toUpperCase();
+  if (!guessed) {
+    for (const [v, m, os, key, native] of PLATFORMS) {
+      if (v.test(vendor) && m.test(d.model ?? "")) return { key, vendor, os, label: `${V} ${os}`, guessed, native };
+    }
+  }
+  return { key: guessed ? "unknown" : "other", vendor, os: "", label: guessed ? `${V} ?` : V, guessed };
+}
+
+// nonNativeProvider: the device is managed through a provider that isn't the one
+// made for its platform (an SR Linux node through openconfig).
+export function nonNativeProvider(pl: Platform, provider?: string) {
+  return !!(pl.native && provider && !provider.startsWith(pl.native));
 }
 
 function badge(status: string, kind: "ready" | "verdict" | "leaf" = "ready") {
