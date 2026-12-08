@@ -118,6 +118,8 @@ interface Placed { x: number; y: number; w: number; h: number }
 
 export function topologyTab(ctx: TopoContext) {
   let graph: TopoGraph | null = null;
+  // devices of groups without links: laid out by kind, not by role (draw sets it)
+  let flatDev = new Set<string>();
   let context = "";
   let sel: Sel = { t: "cluster" };
   let fingerprints: Map<string, string> | null = null;
@@ -536,7 +538,7 @@ export function topologyTab(ctx: TopoContext) {
   };
   const sortKey = (d: TopoDevice): (number | string)[] => {
     const pl = platformOf(d);
-    return [roleRank(roleOf(d)), pl.vendor ? 0 : 1, pl.vendor.toLowerCase(), pl.os ? 0 : 1, pl.os, shortProvider(d.provider ?? ""), d.name];
+    return [flatDev.has(d.id) ? 0 : roleRank(roleOf(d)), pl.vendor ? 0 : 1, pl.vendor.toLowerCase(), pl.os ? 0 : 1, pl.os, shortProvider(d.provider ?? ""), d.name];
   };
   // segments drawn in the overlay layer
   const shownSegs = (g: TopoGraph) => g.segments.filter((sg) => !vniSel.value || sg.id === vniSel.value);
@@ -605,7 +607,13 @@ export function topologyTab(ctx: TopoContext) {
     // Tiers, shared by every group so a row (column) means the same everywhere:
     // super spines (and unmanaged boxes joining sites or spines, a DCI router),
     // spines, leaves and border gateways, other roles, hosts.
+    // A group whose devices have no links (a test lab without Interfaces or
+    // LLDP) has no fabric to draw: its devices share one row (column), in
+    // vendor, platform, provider and name order, whatever their role.
+    const linked = new Set(g.links.flatMap((l) => [l.a.node, l.b.node]));
+    flatDev = new Set([...groups.values()].filter((ds) => !ds.some((d) => linked.has(d.id))).flat().map((d) => d.id));
     const tierOf = (d: TopoDevice) => {
+      if (flatDev.has(d.id)) return 2;
       const r = roleOf(d);
       if (r === "superspine" || r === "super-spine") return 0;
       if (r === "spine") return 1;
@@ -736,6 +744,22 @@ export function topologyTab(ctx: TopoContext) {
     const crowdRun = (k: string) => [false, true].map((mac) => ({ id: `crowd:${k}:${mac ? "mac" : "named"}`, n: (under.get(k) ?? []).filter((e) => isMac(e.name) === mac).length }))
       .filter((r) => sumUp && openCrowds.has(r.id) && r.n > CROWD);
 
+    // flatGrid places a group without links (flatDev) as a grid: a row per
+    // platform (vendor and OS), each ordered by provider and name; columns as
+    // wide as the widest card. Returns the grid's size.
+    const flatGrid = (devs: TopoDevice[], gi: number, x0: number, y0: number) => {
+      const rows = new Map<string, TopoDevice[]>();
+      for (const d of [...devs].sort(devOrder)) { const k = platformOf(d).label; (rows.get(k) ?? rows.set(k, []).get(k)!).push(d); }
+      const cw = Math.max(...devs.map(boxW)), gap = 30;
+      let y = y0, cols = 0;
+      for (const ds of rows.values()) {
+        ds.forEach((d, i) => { pos.set(d.id, { x: x0 + i * (cw + gap), y, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); });
+        y += Math.max(...ds.map(boxH)) + 24;
+        cols = Math.max(cols, ds.length);
+      }
+      return { w: cols * (cw + gap) - gap, h: y - 24 - y0 };
+    };
+
     if (!lr) {
       // ----- top down -----
       let x = 0;
@@ -758,6 +782,14 @@ export function topologyTab(ctx: TopoContext) {
           for (const e of hostsHere) { pos.set(e, box); hiddenIn.set(e, gn); }
           groupBox.push({ name: gn, x, y: box.y - 40, w: box.w + GROUP_PAD * 2, h: GBOX_H + 70 });
           x += box.w + GROUP_PAD * 2 + COL_GAP;
+          placeBetween(gi);
+          return;
+        }
+        if (devs.every((d) => flatDev.has(d.id))) {
+          const y0 = tierY(tiers[0]);
+          const r = flatGrid(devs, gi, x + GROUP_PAD, y0);
+          groupBox.push({ name: gn, x, y: y0 - 40, w: r.w + GROUP_PAD * 2, h: r.h + 70 });
+          x += r.w + GROUP_PAD * 2 + COL_GAP;
           placeBetween(gi);
           return;
         }
@@ -844,11 +876,19 @@ export function topologyTab(ctx: TopoContext) {
           placeBetween(gi);
           return;
         }
+        if (devs.every((d) => flatDev.has(d.id))) {
+          const x0 = tierX(tiers[0]);
+          const r = flatGrid(devs, gi, x0, start);
+          groupBox.push({ name: gn, x: x0 - GROUP_PAD, y: top, w: r.w + GROUP_PAD * 2, h: start - top + r.h + GROUP_PAD });
+          y = start + r.h + GROUP_PAD + GROUP_GAP;
+          placeBetween(gi);
+          return;
+        }
         const cols = new Map<number, TopoDevice[]>();
         for (const d of devs) { const t = tierOf(d); (cols.get(t) ?? cols.set(t, []).get(t)!).push(d); }
         const colH = (t: number) => cols.get(t)!.reduce((h, d) => h + boxH(d) + GAP, -GAP);
         for (const ds of cols.values()) ds.sort(devOrder);
-        const place = (d: TopoDevice, y0: number) => { pos.set(d.id, { x: tierX(tierOf(d)) + (colWs.get(tierOf(d))! - boxW(d)) / 2, y: y0, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); };
+        const place = (d: TopoDevice, y0: number) => { pos.set(d.id, { x: tierX(tierOf(d)), y: y0, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); };
         // Hosts beside the switches they hang off: a block per set of
         // switches, the blocks top to bottom in the order of their switches.
         // The switches then line up with their blocks, and the other columns
