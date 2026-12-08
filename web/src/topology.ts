@@ -11,7 +11,7 @@ import { append, clear, h, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
 import { stringify } from "./json";
-import { nonNativeProvider, platformOf, shortProvider, VENDOR_LABEL, type Platform } from "./operator";
+import { platformOf, shortProvider, VENDOR_LABEL, type Platform } from "./operator";
 
 export interface TopoContext {
   options(): OpOptions;
@@ -526,6 +526,18 @@ export function topologyTab(ctx: TopoContext) {
   };
   const roleRank = (r: string) => { const i = ROLE_ORDER.indexOf(r.toLowerCase()); return i >= 0 ? i : r ? 50 : 60; };
   const isBgw = (d: TopoDevice) => { if (d.overlay?.bgw) return true; const v = label(d, bgwKey.value.trim()); return !!v && v !== "false"; };
+  // devOrder: the order of devices within a row (column): role, then vendor,
+  // platform, provider and name, so devices of a kind sit together; unknown
+  // vendors and platforms after the known ones
+  const devOrder = (a: TopoDevice, b: TopoDevice) => {
+    const ka = sortKey(a), kb = sortKey(b);
+    for (let i = 0; i < ka.length; i++) { const c = typeof ka[i] === "number" ? (ka[i] as number) - (kb[i] as number) : (ka[i] as string).localeCompare(kb[i] as string); if (c) return c; }
+    return 0;
+  };
+  const sortKey = (d: TopoDevice): (number | string)[] => {
+    const pl = platformOf(d);
+    return [roleRank(roleOf(d)), pl.vendor ? 0 : 1, pl.vendor.toLowerCase(), pl.os ? 0 : 1, pl.os, shortProvider(d.provider ?? ""), d.name];
+  };
   // segments drawn in the overlay layer
   const shownSegs = (g: TopoGraph) => g.segments.filter((sg) => !vniSel.value || sg.id === vniSel.value);
   // the ports carrying a shown segment's VLAN: "device|port"
@@ -759,7 +771,7 @@ export function topologyTab(ctx: TopoContext) {
         const gw = Math.max(...rowW, hostW) + GROUP_PAD * 2;
         ts.forEach((t, ti) => {
           // border, aggregation, leaf, ToR from left to right, each by name
-          const ds = rows.get(t)!.sort((a, b) => roleRank(roleOf(a)) - roleRank(roleOf(b)) || a.name.localeCompare(b.name));
+          const ds = rows.get(t)!.sort(devOrder);
           let cx = x + GROUP_PAD + (gw - GROUP_PAD * 2 - rowW[ti]) / 2;
           for (const d of ds) {
             pos.set(d.id, { x: cx, y: tierY(t), w: boxW(d), h: boxH(d) });
@@ -835,7 +847,7 @@ export function topologyTab(ctx: TopoContext) {
         const cols = new Map<number, TopoDevice[]>();
         for (const d of devs) { const t = tierOf(d); (cols.get(t) ?? cols.set(t, []).get(t)!).push(d); }
         const colH = (t: number) => cols.get(t)!.reduce((h, d) => h + boxH(d) + GAP, -GAP);
-        for (const ds of cols.values()) ds.sort((a, b) => roleRank(roleOf(a)) - roleRank(roleOf(b)) || a.name.localeCompare(b.name));
+        for (const ds of cols.values()) ds.sort(devOrder);
         const place = (d: TopoDevice, y0: number) => { pos.set(d.id, { x: tierX(tierOf(d)) + (colWs.get(tierOf(d))! - boxW(d)) / 2, y: y0, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); };
         // Hosts beside the switches they hang off: a block per set of
         // switches, the blocks top to bottom in the order of their switches.
@@ -1651,8 +1663,7 @@ export function topologyTab(ctx: TopoContext) {
         ["Platform", h("span", { class: `plat-pill plat-${pl.key}` + (pl.guessed ? " guessed" : ""), title: platTitle(pl) }, pl.label)],
         ["Model", d.model ?? ""], ["Firmware", d.firmware ?? ""],
         ["Serial", d.serial ?? ""],
-        ["Provider", d.provider ? h("span", { title: d.provider }, shortProvider(d.provider),
-          nonNativeProvider(pl, d.provider) ? h("span", { class: "topo-prov nonnative" }, ` (not the ${pl.os} provider)`) : null) : ""],
+        ["Provider", d.provider ? h("span", { title: d.provider }, shortProvider(d.provider)) : ""],
         ["Address", d.address ?? ""], ["Phase", d.phase ?? ""],
         ["Ports", d.portSummary ?? `${d.ports.length}`],
         ["Labels", Object.keys(d.labels ?? {}).length ? h("div", { class: "small mono" }, ...Object.entries(d.labels!).map(([k, v]) => h("div", {}, `${k}=${v}`))) : ""]]),
@@ -2558,10 +2569,7 @@ function platTitle(pl: Platform) {
 }
 function provText(d: TopoDevice) { return d.provider ? `provider: ${shortProvider(d.provider)}` : "provider: ?"; }
 function provLine(d: TopoDevice, x: number, y: number) {
-  const pl = platformOf(d), off = nonNativeProvider(pl, d.provider);
-  return s("text", { class: "topo-sub topo-prov" + (off ? " nonnative" : ""), x, y },
-    s("title", {}, (d.provider ?? "no provider") + (off ? `\nNot the ${pl.os} provider: the operator manages this ${pl.label} device through ${shortProvider(d.provider!)}` : "")),
-    provText(d));
+  return s("text", { class: "topo-sub topo-prov", x, y }, s("title", {}, d.provider ?? "no provider"), provText(d));
 }
 function platTag(g: SVGGElement, pl: Platform, p: { x: number; y: number; w: number }) {
   const w = tagW(pl), x = p.x + p.w - w - 8, y = p.y + 8;

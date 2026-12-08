@@ -805,7 +805,6 @@ tr.muted td { color: var(--muted); }
 .topo-plat text { fill: var(--bg); font: 700 9.5px system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing: .4px; }
 .topo-plat.guessed rect { fill: none; stroke-dasharray: 3 2; }
 .topo-plat.guessed text { fill: var(--pc); }
-.topo-prov.nonnative { fill: var(--kind-ll); color: var(--kind-ll); font-weight: 600; }
 .topo-legend i.plat { display: inline-block; width: 12px; height: 10px; border-radius: 2px; background: var(--pc); }
 .topo-legend i.plat.guessed { background: none; border: 1px dashed var(--pc); }
 .topo-legend .legend-sep { width: 1px; align-self: stretch; background: var(--line); }
