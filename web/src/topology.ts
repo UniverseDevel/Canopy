@@ -113,6 +113,10 @@ interface Tunnel { id: string; a: string; b: string; vnis: number[]; state: stri
 // group name tabs: height and font size at zoom 1, smallest text height on screen
 const TAB_H = 28, TAB_FONT = 17, TAB_MIN_PX = 14;
 const PW = 38, PH = 16, PORT_W = 32, BOX_MIN = 170, BOX_H = 62, GBOX_H = 76, ROW_GAP = 120, COL_GAP = 90, GROUP_PAD = 24, HOST_GAP = 70;
+// the strip of devices with an unknown role under their group: the gap
+// between its cards top down (STRIP_H), and above it and between its rows
+// left to right (STRIP_GAP)
+const STRIP_H = 60, STRIP_GAP = 100;
 
 interface Placed { x: number; y: number; w: number; h: number }
 
@@ -606,7 +610,8 @@ export function topologyTab(ctx: TopoContext) {
     const devGroup = new Map<string, number>();
     // Tiers, shared by every group so a row (column) means the same everywhere:
     // super spines (and unmanaged boxes joining sites or spines, a DCI router),
-    // spines, leaves and border gateways, other roles, hosts.
+    // spines, leaves and border gateways, hosts. Other roles go in a strip
+    // under their group (see aside).
     // A group whose devices have no links (a test lab without Interfaces or
     // LLDP) has no fabric to draw: its devices share one row (column), in
     // vendor, platform, provider and name order, whatever their role.
@@ -621,6 +626,10 @@ export function topologyTab(ctx: TopoContext) {
       const rank = roleRank(r);
       return rank < 50 || isBgw(d) ? 2 : 3;
     };
+    // A device of a role the layout doesn't know (tier 3) has no column in
+    // the fabric: it sits in a strip under its group, below the hosts, a row
+    // per platform like a group without links.
+    const aside = (d: TopoDevice) => tierOf(d) === 3;
     const groupOf = (d: TopoDevice) => (gk ? label(d, gk) || "(no " + gk.split("/").pop() + ")" : "");
     const devById = new Map(g.devices.map((d) => [d.id, d]));
     const peersOf = (id: string) => [...new Set(g.links.filter((l) => l.a.node === id || l.b.node === id).map((l) => (l.a.node === id ? l.b.node : l.a.node)))];
@@ -638,7 +647,7 @@ export function topologyTab(ctx: TopoContext) {
     const offLayer = (e: TopoExternal) => lay === "physical" && !linkedNodes.has(e.id);
     for (const e of g.externals) {
       const ds = peersOf(e.id).map((id) => devById.get(id));
-      if (!ds.length || !ds.every((d) => d && tierOf(d) >= 2)) continue;
+      if (!ds.length || !ds.every((d) => d && tierOf(d) >= 2 && !aside(d))) continue;
       const gs = [...new Set(ds.map((d) => groupNames.indexOf(groupOf(d!))))].sort((a, b) => a - b);
       if (gs.length === 1) { hostOf.set(e.id, ds.map((d) => d!.id)); continue; }
       between.add(e.id);
@@ -679,11 +688,14 @@ export function topologyTab(ctx: TopoContext) {
     }
     const bundlesOf = (d: TopoDevice) => [...new Set(d.ports.filter((p) => bundled.has(d.id + "|" + p.name)).map((p) => bundled.get(d.id + "|" + p.name)!))];
 
-    const used = new Set<number>(g.devices.map(tierOf));
+    const used = new Set<number>(g.devices.filter((d) => !aside(d)).map(tierOf));
     if (g.externals.some((e) => !hostOf.has(e.id) && !between.has(e.id) && !offLayer(e))) used.add(0);
     if (between.size) used.add(2);
     if (hostOf.size) used.add(4);
+    if (!used.size) used.add(2);
     const tiers = [...used].sort((a, b) => a - b);
+    // the first tier a group's fabric (devices outside the strip) uses
+    const firstTier = (devs: TopoDevice[]) => { const ts = devs.filter((d) => !aside(d)).map(tierOf); return ts.length ? Math.min(...ts) : tiers[0]; };
 
     // ----- what a device card holds, and its size -----
     // the tier a node is drawn in: a port faces its peer, up (left) towards a
@@ -691,7 +703,20 @@ export function topologyTab(ctx: TopoContext) {
     const nodeTier = (id: string) => { const d = devById.get(id); if (d) return tierOf(d); if (hostOf.has(id)) return 4; if (between.has(id)) return 2; return 0; };
     const portPeer = new Map<string, string>();
     for (const l of g.links) { portPeer.set(l.a.node + "|" + l.a.port, l.b.node); portPeer.set(l.b.node + "|" + l.b.port, l.a.node); }
-    const towardLower = (d: TopoDevice, port: string) => { const p = portPeer.get(d.id + "|" + port); return p !== undefined && nodeTier(p) < tierOf(d); };
+    // Left to right, a strip's cards sit side by side: a port to another card
+    // of the strip faces it (left when it is further left in its platform's
+    // row, as flatGrid lays them out), so the line goes around the cards in
+    // between instead of along the row through them.
+    const stripCol = new Map<string, number>();
+    const stripRows = new Map<string, TopoDevice[]>();
+    for (const d of g.devices.filter(aside).sort(devOrder)) { const k = groupOf(d) + "|" + platformOf(d).label; (stripRows.get(k) ?? stripRows.set(k, []).get(k)!).push(d); }
+    for (const ds of stripRows.values()) ds.forEach((d, i) => stripCol.set(d.id, i));
+    const towardLower = (d: TopoDevice, port: string) => {
+      const p = portPeer.get(d.id + "|" + port);
+      if (p === undefined) return false;
+      if (lr && stripCol.has(d.id) && stripCol.has(p)) return stripCol.get(p)! < stripCol.get(d.id)!;
+      return nodeTier(p) < tierOf(d);
+    };
     const portsOf = (d: TopoDevice) => d.ports.filter((pt) => shown(pt, linkedPorts, d) && !bundled.has(d.id + "|" + pt.name));
     // the side a node's lines without a port leave from, like its ports: up
     // (left) towards a lower tier, down (right) otherwise
@@ -746,18 +771,25 @@ export function topologyTab(ctx: TopoContext) {
 
     // flatGrid places a group without links (flatDev) as a grid: a row per
     // platform (vendor and OS), each ordered by provider and name; columns as
-    // wide as the widest card. Returns the grid's size.
-    const flatGrid = (devs: TopoDevice[], gi: number, x0: number, y0: number) => {
+    // wide as the widest card, hgap and vgap apart. Returns the grid's size.
+    const flatGrid = (devs: TopoDevice[], gi: number, x0: number, y0: number, hgap = 30, vgap = 24) => {
       const rows = new Map<string, TopoDevice[]>();
       for (const d of [...devs].sort(devOrder)) { const k = platformOf(d).label; (rows.get(k) ?? rows.set(k, []).get(k)!).push(d); }
-      const cw = Math.max(...devs.map(boxW)), gap = 30;
+      const cw = Math.max(...devs.map(boxW));
       let y = y0, cols = 0;
       for (const ds of rows.values()) {
-        ds.forEach((d, i) => { pos.set(d.id, { x: x0 + i * (cw + gap), y, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); });
-        y += Math.max(...ds.map(boxH)) + 24;
+        ds.forEach((d, i) => { pos.set(d.id, { x: x0 + i * (cw + hgap), y, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); });
+        y += Math.max(...ds.map(boxH)) + vgap;
         cols = Math.max(cols, ds.length);
       }
-      return { w: cols * (cw + gap) - gap, h: y - 24 - y0 };
+      return { w: cols * (cw + hgap) - hgap, h: y - vgap - y0 };
+    };
+    // the width flatGrid will take, before placing anything
+    const gridW = (devs: TopoDevice[], hgap = 30) => {
+      if (!devs.length) return 0;
+      const n = new Map<string, number>();
+      for (const d of devs) { const k = platformOf(d).label; n.set(k, (n.get(k) ?? 0) + 1); }
+      return Math.max(...n.values()) * (Math.max(...devs.map(boxW)) + hgap) - hgap;
     };
 
     if (!lr) {
@@ -775,7 +807,7 @@ export function topologyTab(ctx: TopoContext) {
         const devs = groups.get(gn)!;
         const hostsHere = [...hostOf].filter(([, ds]) => ds.some((d) => devs.some((x) => x.id === d))).map(([e]) => e);
         if (collapsed.has(gn)) {
-          const t = Math.min(...devs.map(tierOf));
+          const t = firstTier(devs);
           const box = { x: x + GROUP_PAD, y: tierY(t), w: 230, h: GBOX_H };
           pos.set("grp:" + gn, box);
           for (const d of devs) { pos.set(d.id, box); devGroup.set(d.id, gi); hiddenIn.set(d.id, gn); }
@@ -785,7 +817,7 @@ export function topologyTab(ctx: TopoContext) {
           placeBetween(gi);
           return;
         }
-        if (devs.every((d) => flatDev.has(d.id))) {
+        if (devs.every((d) => flatDev.has(d.id) || aside(d))) {
           const y0 = tierY(tiers[0]);
           const r = flatGrid(devs, gi, x + GROUP_PAD, y0);
           groupBox.push({ name: gn, x, y: y0 - 40, w: r.w + GROUP_PAD * 2, h: r.h + 70 });
@@ -793,14 +825,15 @@ export function topologyTab(ctx: TopoContext) {
           placeBetween(gi);
           return;
         }
+        const strip = devs.filter(aside);
         const rows = new Map<number, TopoDevice[]>();
-        for (const d of devs) { const t = tierOf(d); (rows.get(t) ?? rows.set(t, []).get(t)!).push(d); }
+        for (const d of devs) { if (aside(d)) continue; const t = tierOf(d); (rows.get(t) ?? rows.set(t, []).get(t)!).push(d); }
         const ts = [...rows.keys()].sort((a, b) => a - b);
         const rowW = ts.map((t) => rows.get(t)!.reduce((w, d) => w + boxW(d) + 30, -30));
         // hosts under their leaves: the group is at least as wide as they are
         const ids = new Set(devs.map((d) => d.id));
         const hostW = [...hostItems].filter(([k]) => k.split(",").some((d) => ids.has(d))).reduce((w, [, it]) => w + Math.min(it.length, COLS) * (130 + HGAP), 0) - HGAP;
-        const gw = Math.max(...rowW, hostW) + GROUP_PAD * 2;
+        const gw = Math.max(...rowW, hostW, gridW(strip, STRIP_H)) + GROUP_PAD * 2;
         ts.forEach((t, ti) => {
           // border, aggregation, leaf, ToR from left to right, each by name
           const ds = rows.get(t)!.sort(devOrder);
@@ -813,7 +846,9 @@ export function topologyTab(ctx: TopoContext) {
         });
         const top = tierY(ts[0]) - 40;
         const last = ts[ts.length - 1];
-        const bottom = (hostsHere.length ? tierY(4) + (hostRows(ids) - 1) * (BOX_H + WRAP_GAP) + BOX_H : tierY(last) + tierHs.get(last)!) + 30;
+        let bottom = (hostsHere.length ? tierY(4) + (hostRows(ids) - 1) * (BOX_H + WRAP_GAP) + BOX_H : tierY(last) + tierHs.get(last)!) + 30;
+        // the strip under everything
+        if (strip.length) bottom += ROW_GAP - 30 + flatGrid(strip, gi, x + GROUP_PAD, bottom - 30 + ROW_GAP, STRIP_H, ROW_GAP).h + 30;
         groupBox.push({ name: gn, x, y: top, w: gw, h: bottom - top });
         x += gw + COL_GAP;
         placeBetween(gi);
@@ -865,7 +900,7 @@ export function topologyTab(ctx: TopoContext) {
         const ids = new Set(devs.map((d) => d.id));
         const hostsHere = [...hostOf].filter(([, ds]) => ds.some((d) => ids.has(d))).map(([e]) => e);
         const top = y, start = y + (gk ? 40 : 0);
-        const tmin = Math.min(...devs.map(tierOf));
+        const tmin = firstTier(devs);
         if (collapsed.has(gn)) {
           const box = { x: tierX(tmin), y: start, w: CARD_W, h: GBOX_H };
           pos.set("grp:" + gn, box);
@@ -876,7 +911,7 @@ export function topologyTab(ctx: TopoContext) {
           placeBetween(gi);
           return;
         }
-        if (devs.every((d) => flatDev.has(d.id))) {
+        if (devs.every((d) => flatDev.has(d.id) || aside(d))) {
           const x0 = tierX(tiers[0]);
           const r = flatGrid(devs, gi, x0, start);
           groupBox.push({ name: gn, x: x0 - GROUP_PAD, y: top, w: r.w + GROUP_PAD * 2, h: start - top + r.h + GROUP_PAD });
@@ -884,8 +919,9 @@ export function topologyTab(ctx: TopoContext) {
           placeBetween(gi);
           return;
         }
+        const strip = devs.filter(aside), fabric = devs.filter((d) => !aside(d));
         const cols = new Map<number, TopoDevice[]>();
-        for (const d of devs) { const t = tierOf(d); (cols.get(t) ?? cols.set(t, []).get(t)!).push(d); }
+        for (const d of fabric) { const t = tierOf(d); (cols.get(t) ?? cols.set(t, []).get(t)!).push(d); }
         const colH = (t: number) => cols.get(t)!.reduce((h, d) => h + boxH(d) + GAP, -GAP);
         for (const ds of cols.values()) ds.sort(devOrder);
         const place = (d: TopoDevice, y0: number) => { pos.set(d.id, { x: tierX(tierOf(d)), y: y0, w: boxW(d), h: boxH(d) }); devGroup.set(d.id, gi); };
@@ -924,8 +960,8 @@ export function topologyTab(ctx: TopoContext) {
           let y0 = Number.isNaN(c) ? start : Math.max(start, c - colH(t) / 2);
           for (const d of ds) { place(d, y0); y0 += boxH(d) + GAP; }
         }
-        const bottoms = [...devs.map((d) => pos.get(d.id)!.y + boxH(d)), ...blocks.map((b) => blockY.get(b.k)! + b.h)];
-        const gh = Math.max(...bottoms) - start;
+        const bottoms = [...fabric.map((d) => pos.get(d.id)!.y + boxH(d)), ...blocks.map((b) => blockY.get(b.k)! + b.h)];
+        let gh = Math.max(...bottoms) - start;
         for (const b of blocks) {
           const y0 = blockY.get(b.k)!;
           b.it.forEach((it, n) => {
@@ -935,7 +971,16 @@ export function topologyTab(ctx: TopoContext) {
           });
           for (const r of crowdRun(b.k)) openRuns.push({ ...r, x: tierX(4), y: y0 - 8 });
         }
-        const right = hostsHere.length ? tierX(4) + EXT.w : Math.max(...devs.map((d) => pos.get(d.id)!.x + boxW(d)));
+        let right = hostsHere.length ? tierX(4) + EXT.w : Math.max(...fabric.map((d) => pos.get(d.id)!.x + boxW(d)));
+        // the strip under everything
+        // (from the second column: under the first, their lines up to it
+        // would bend back through its cards)
+        if (strip.length) {
+          const x0 = tierX(tiers.find((t) => t > tmin && cols.has(t)) ?? tmin);
+          const r = flatGrid(strip, gi, x0, start + gh + STRIP_GAP, colGap, STRIP_GAP);
+          gh += STRIP_GAP + r.h;
+          right = Math.max(right, x0 + r.w);
+        }
         groupBox.push({ name: gn, x: tierX(tmin) - GROUP_PAD, y: top, w: right - tierX(tmin) + GROUP_PAD * 2, h: start - top + gh + GROUP_PAD });
         y = start + gh + GROUP_PAD + GROUP_GAP;
         placeBetween(gi);
