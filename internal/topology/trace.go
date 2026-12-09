@@ -9,8 +9,8 @@ import (
 // Path trace (phase 6a): how a frame on an overlay segment travels from one
 // port to another, hop by hop, with the headers it carries on each stretch.
 // It is computed from the graph alone (what the operator configures and
-// reports): the segment's members and VTEPs, the OSPF adjacencies that are up
-// (the underlay), the EVPN domains and the border gateways. It shows every
+// reports): the segment's members and VTEPs, the OSPF and IS-IS adjacencies
+// that are up or inferred (the underlay), the EVPN domains and the border gateways. It shows every
 // equal-cost underlay path, since a flow takes one of them by its hash.
 
 // TraceEnd is where a frame enters or leaves: a port on a Device.
@@ -63,7 +63,8 @@ type BUM struct {
 }
 
 type adj struct {
-	to, port, peerPort, link string
+	to, port, peerPort, link, proto string
+	inferred                        bool // an IS-IS adjacency nobody reports
 }
 
 const maxPaths = 8
@@ -174,6 +175,7 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 		}
 	}
 	// one stretch over the underlay between two VTEPs of a domain
+	inferred := false // a path uses an IS-IS adjacency that is only inferred
 	stretch := func(a, b *SegmentMember, encapAt, decapAt string) [][]*Hop {
 		var out [][]*Hop
 		for _, p := range under.paths(a.Device, b.Device) {
@@ -189,8 +191,9 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 					h.Action = fmt.Sprintf("receives VXLAN for its own address %s, VNI %d → VLAN %d", b.VTEP, vni, b.VLAN)
 				default:
 					h.Role = "spine (transit)"
-					h.Action = fmt.Sprintf("routes the outer packet to %s (OSPF); doesn't look inside", b.VTEP)
+					h.Action = fmt.Sprintf("routes the outer packet to %s (%s); doesn't look inside", b.VTEP, protoName(step.proto))
 				}
+				inferred = inferred || step.inferred
 				hops = append(hops, h)
 			}
 			out = append(out, hops)
@@ -201,7 +204,7 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 		t.Kind = "fabric"
 		paths := stretch(src, dst, "encap", "decap")
 		if len(paths) == 0 {
-			return t.block(fmt.Sprintf("no underlay path from %s to %s: no chain of OSPF adjacencies that are up", nodeShort(src.Device), nodeShort(dst.Device)))
+			return t.block(fmt.Sprintf("no underlay path from %s to %s: no chain of OSPF or IS-IS adjacencies that are up", nodeShort(src.Device), nodeShort(dst.Device)))
 		}
 		for _, p := range paths {
 			first, last := p[0], p[len(p)-1]
@@ -212,6 +215,7 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 		}
 		t.Paths = paths
 		t.BUM = g.bum(seg, src)
+		t.noteInferred(inferred)
 		if len(paths) > 1 {
 			t.Notes = append(t.Notes, fmt.Sprintf("%d equal-cost underlay paths: a flow takes one, chosen by the hash of its headers (the outer UDP source port carries the inner flow's hash)", len(paths)))
 		}
@@ -239,8 +243,27 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 	} else {
 		legB = stretch(bgwB, dst, "encap", "decap")
 	}
-	if len(legA) == 0 || len(legB) == 0 || dci == nil {
-		return t.block("no complete path: an underlay stretch to or from a border gateway, or the DCI between them, is missing")
+	noLeg := func(a, b *SegmentMember, gw string) *Trace {
+		return t.block(fmt.Sprintf("no underlay path from %s to %s (%s): no chain of OSPF or IS-IS adjacencies that are up",
+			nodeShort(a.Device), nodeShort(b.Device), gw))
+	}
+	switch {
+	case len(legA) == 0:
+		return noLeg(src, bgwA, "its border gateway")
+	case len(legB) == 0:
+		return noLeg(bgwB, dst, "the far site's border gateway to the destination")
+	case dci == nil:
+		var none []string
+		for _, m := range []*SegmentMember{bgwA, bgwB} {
+			if g.dciPort(m) == "" {
+				none = append(none, nodeShort(m.Device))
+			}
+		}
+		verb := "has"
+		if len(none) > 1 {
+			verb = "have"
+		}
+		return t.block(fmt.Sprintf("no DCI between the border gateways: %s %s no interconnect port linked to an unmanaged router (the DCI)", strings.Join(none, " and "), verb))
 	}
 	for _, a := range legA {
 		for _, b := range legB {
@@ -278,8 +301,22 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 			t.Paths = append(t.Paths, p)
 		}
 	}
+	t.noteInferred(inferred)
 	t.Notes = append(t.Notes, "between sites the frame is wrapped three times: in site A to its border gateway, between the gateways over the DCI, and in site B from its gateway")
 	return t
+}
+
+func (t *Trace) noteInferred(inferred bool) {
+	if inferred {
+		t.Notes = append(t.Notes, "the path assumes IS-IS adjacencies that are only inferred: the ISIS objects report no adjacency state, so Canopy can't confirm them")
+	}
+}
+
+func protoName(p string) string {
+	if p == "isis" {
+		return "IS-IS"
+	}
+	return strings.ToUpper(p)
 }
 
 func (t *Trace) block(why string) *Trace {
@@ -320,17 +357,20 @@ func tagged(d *Device, port string, vlan int64) bool {
 	return false
 }
 
-// underlay is the routed fabric: Devices joined by OSPF adjacencies that are up.
+// underlay is the routed fabric: Devices joined by OSPF adjacencies that are
+// up and IS-IS adjacencies that are up or inferred.
 type underlayGraph map[string][]adj
 
 func (g *Graph) underlay() underlayGraph {
 	u := underlayGraph{}
 	for _, s := range g.Sessions {
-		if s.Proto != "ospf" || s.State != SessionUp || s.Link == "" {
+		usable := s.State == SessionUp || s.Proto == "isis" && s.State == SessionInferred
+		if s.Proto != "ospf" && s.Proto != "isis" || !usable || s.Link == "" {
 			continue
 		}
-		u[s.A.Node] = append(u[s.A.Node], adj{to: s.B.Node, port: s.A.Port, peerPort: s.B.Port, link: s.Link})
-		u[s.B.Node] = append(u[s.B.Node], adj{to: s.A.Node, port: s.B.Port, peerPort: s.A.Port, link: s.Link})
+		inf := s.State == SessionInferred
+		u[s.A.Node] = append(u[s.A.Node], adj{to: s.B.Node, port: s.A.Port, peerPort: s.B.Port, link: s.Link, proto: s.Proto, inferred: inf})
+		u[s.B.Node] = append(u[s.B.Node], adj{to: s.A.Node, port: s.B.Port, peerPort: s.A.Port, link: s.Link, proto: s.Proto, inferred: inf})
 	}
 	for k := range u {
 		sort.Slice(u[k], func(i, j int) bool { return u[k][i].to+u[k][i].port < u[k][j].to+u[k][j].port })
@@ -338,7 +378,12 @@ func (g *Graph) underlay() underlayGraph {
 	return u
 }
 
-type step struct{ node, in, out, link string }
+// step is one hop of an underlay path; proto and inferred describe the
+// adjacency it leaves by.
+type step struct {
+	node, in, out, link, proto string
+	inferred                   bool
+}
 
 // paths lists every shortest path (by hop count) between two Devices, up to
 // maxPaths.
@@ -370,7 +415,7 @@ func (u underlayGraph) paths(a, b string) [][]step {
 		}
 		for _, e := range u[n] {
 			if dist[e.to] == dist[n]+1 && dist[e.to] <= dist[b] {
-				walk(e.to, e.peerPort, append(acc, step{node: n, in: in, out: e.port, link: e.link}))
+				walk(e.to, e.peerPort, append(acc, step{node: n, in: in, out: e.port, link: e.link, proto: e.proto, inferred: e.inferred}))
 			}
 		}
 	}
@@ -381,26 +426,8 @@ func (u underlayGraph) paths(a, b string) [][]step {
 // dci is the stretch between two border gateways: over their interconnect
 // links to the unmanaged DCI router, and on to the other gateway.
 func (g *Graph) dci(a, b *SegmentMember, vni int64, vx func(x, y string) []*Header) []*Hop {
-	devs := map[string]*Device{}
-	for _, d := range g.Devices {
-		devs[d.ID] = d
-	}
-	dciPort := func(m *SegmentMember) (port, ext, extPort, link string) {
-		d := devs[m.Device]
-		if d == nil || d.Overlay == nil || d.Overlay.BGW == nil {
-			return
-		}
-		for _, l := range g.Links {
-			for _, e := range [][2]Endpoint{{l.A, l.B}, {l.B, l.A}} {
-				if e[0].Node == m.Device && contains(d.Overlay.BGW.Interconnect, e[0].Port) && strings.HasPrefix(e[1].Node, "ext:") {
-					return e[0].Port, e[1].Node, e[1].Port, l.ID
-				}
-			}
-		}
-		return
-	}
-	pa, xa, xpa, la := dciPort(a)
-	pb, xb, xpb, lb := dciPort(b)
+	pa, xa, xpa, la := g.dciLink(a)
+	pb, xb, xpb, lb := g.dciLink(b)
 	if pa == "" || pb == "" {
 		return nil
 	}
@@ -415,6 +442,33 @@ func (g *Graph) dci(a, b *SegmentMember, vni int64, vx func(x, y string) []*Head
 	}
 	hops = append(hops, &Hop{Node: b.Device, In: pb})
 	return hops
+}
+
+// dciLink is a border gateway's link to the DCI: an interconnect port linked
+// to an unmanaged router.
+func (g *Graph) dciLink(m *SegmentMember) (port, ext, extPort, link string) {
+	var d *Device
+	for _, x := range g.Devices {
+		if x.ID == m.Device {
+			d = x
+		}
+	}
+	if d == nil || d.Overlay == nil || d.Overlay.BGW == nil {
+		return
+	}
+	for _, l := range g.Links {
+		for _, e := range [][2]Endpoint{{l.A, l.B}, {l.B, l.A}} {
+			if e[0].Node == m.Device && contains(d.Overlay.BGW.Interconnect, e[0].Port) && strings.HasPrefix(e[1].Node, "ext:") {
+				return e[0].Port, e[1].Node, e[1].Port, l.ID
+			}
+		}
+	}
+	return
+}
+
+func (g *Graph) dciPort(m *SegmentMember) string {
+	p, _, _, _ := g.dciLink(m)
+	return p
 }
 
 // bum: how broadcasts and unknown unicast (an ARP request) reach the other

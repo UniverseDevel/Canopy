@@ -87,8 +87,9 @@ const CAT_LABEL: Record<string, string> = {
 const CAT_ORDER = Object.keys(CAT_LABEL);
 const SESS_TEXT: Record<string, string> = {
   up: "Up: every end that reports the session reports it established (BGP) or full (OSPF).",
+  inferred: "Inferred (IS-IS): the operator reports no IS-IS adjacencies, so this is inferred: IS-IS is ready on both ends and the link is up.",
   down: "Down: an end reports the session, but not established or full.",
-  missing: "Missing: both ends' config intends it (OSPF on both ends of a link), neither reports it.",
+  missing: "Missing: both ends' config intends it (OSPF or IS-IS on both ends of a link), but neither reports it, or the IS-IS levels or areas don't match.",
   partial: "Partial: only one Device configures the session; the other end is a Device without the matching peer.",
   unknown: "Unknown: configured, but no state is reported (for example, the peer isn't managed).",
 };
@@ -101,6 +102,7 @@ type Layer = "physical" | "underlay" | "overlay";
 // a BGP session carrying EVPN is the overlay's control plane (it tells VTEPs
 // which hosts sit behind which VTEP); OSPF, IS-IS, PIM and BGP carrying only
 // IP unicast make the underlay, the routed fabric the VXLAN packets cross
+const protoLabel = (p: string) => (p === "isis" ? "IS-IS" : p.toUpperCase());
 const overlaySess = (x: { proto: string; info?: string[] }) => x.proto === "bgp" && !!x.info?.includes("L2VPN EVPN");
 type Sel = { t: "cluster" } | { t: "device"; id: string } | { t: "port"; dev: string; port: string } | { t: "link"; id: string }
   | { t: "ext"; id: string } | { t: "res"; id: string } | { t: "kind"; kind: string }
@@ -274,7 +276,7 @@ export function topologyTab(ctx: TopoContext) {
       case "underlay":
         append(legend, h("span", { title: "OSPF or IS-IS adjacency, over the physical link" }, h("i", { class: "ss ospf" }), "OSPF / IS-IS"),
           h("span", { title: "BGP session carrying IP unicast (not EVPN)" }, h("i", { class: "ss bgp" }), "BGP (IP)"),
-          ...["up", "down", "missing", "partial", "unknown"].map((st) => h("span", { title: SESS_TEXT[st] }, h("i", { class: "ss st-" + st }), st)),
+          ...["up", "inferred", "down", "missing", "partial", "unknown"].map((st) => h("span", { title: SESS_TEXT[st] }, h("i", { class: "ss st-" + st }), st)),
           h("span", { class: "muted", title: "RP: holds a PIM rendezvous point address (multicast for broadcasts in the overlay)." }, "RP · PIM on the device"));
         break;
       case "overlay":
@@ -470,7 +472,7 @@ export function topologyTab(ctx: TopoContext) {
     if (t === "dev") return `Device ${rest}`;
     if (t === "port") { const [d, p] = rest.split("|"); return `${d.split("/")[1]} ${p}`; }
     if (t === "link") { const l = g.links.find((x) => x.id === rest); return l ? `link ${epText(l.a)} — ${epText(l.b)}${l.state ? ": " + l.state : ""}` : "link"; }
-    if (t === "sess") { const x = g.sessions.find((y) => y.id === rest); return x ? `${x.proto.toUpperCase()} ${nodeName(x.a.node)} — ${nodeName(x.b.node)}: ${x.state}` : "session"; }
+    if (t === "sess") { const x = g.sessions.find((y) => y.id === rest); return x ? `${protoLabel(x.proto)} ${nodeName(x.a.node)} — ${nodeName(x.b.node)}: ${x.state}` : "session"; }
     if (t === "seg") return `VNI ${rest.replace("vni:", "")}`;
     if (t === "res") { const r = g.resources.find((x) => x.id === rest); if (r) return resText(r, g, full); }
     return rest.replace(/\/[^/]+\//, " ");
@@ -1438,7 +1440,7 @@ export function topologyTab(ctx: TopoContext) {
   function sessEl(x: TopoSession, d: string) {
     const gEl = s("g", { class: `topo-sess ${x.proto} st-${x.state}` + (isSel("sess", x.id) ? " sel" : "") + hlClass("sess", x.id) + (isNew("sess:" + x.id) ? " chg" : "") });
     gEl.addEventListener("click", clicked(() => select({ t: "sess", id: x.id })));
-    gEl.append(s("title", {}, `${x.proto.toUpperCase()} ${sessEnd(x.a)} — ${sessEnd(x.b)}\n${SESS_TEXT[x.state] ?? x.state}${x.info?.length ? "\n" + x.info.join(", ") : ""}${x.detail ? "\n" + x.detail : ""}`),
+    gEl.append(s("title", {}, `${protoLabel(x.proto)} ${sessEnd(x.a)} — ${sessEnd(x.b)}\n${SESS_TEXT[x.state] ?? x.state}${x.info?.length ? "\n" + x.info.join(", ") : ""}${x.detail ? "\n" + x.detail : ""}`),
       s("path", { class: "hit", d }), s("path", { class: "line", d }));
     return gEl;
   }
@@ -1851,7 +1853,7 @@ export function topologyTab(ctx: TopoContext) {
   const goSess = (x: TopoSession, from?: string) => {
     const other = from ? (x.a.node === from ? x.b : x.a) : undefined;
     return h("button", { class: "link small", onclick: () => select({ t: "sess", id: x.id }, true) },
-      other ? `${x.proto.toUpperCase()} → ${sessEnd(other)}` : `${x.proto.toUpperCase()} ${sessEnd(x.a)} — ${sessEnd(x.b)}`);
+      other ? `${protoLabel(x.proto)} → ${sessEnd(other)}` : `${protoLabel(x.proto)} ${sessEnd(x.a)} — ${sessEnd(x.b)}`);
   };
   const goSeg = (sg: TopoSegment) => h("button", { class: "link small", onclick: () => select({ t: "seg", id: sg.id }, true) }, `VNI ${sg.vni} (${sg.type}${sg.vrf ? " " + sg.vrf : ""})`);
   const sessList = (xs: TopoSession[], from?: string) => xs.length
@@ -1906,7 +1908,7 @@ export function topologyTab(ctx: TopoContext) {
         ["Configured by", e.res ? goRes(e.res) : e.node.startsWith("ext:") ? "not managed" : h("span", { class: "err" }, "nothing on this end")]]));
     const link = x.link ? g_().links.find((l) => l.id === x.link) : undefined;
     return [
-      h("h3", {}, x.proto === "bgp" ? "BGP session " : "OSPF adjacency ", sessTag(x)),
+      h("h3", {}, x.proto === "bgp" ? "BGP session " : `${protoLabel(x.proto)} adjacency `, sessTag(x)),
       h("p", { class: "small" }, SESS_TEXT[x.state] ?? x.state),
       x.detail ? h("p", { class: "small err" }, x.detail) : null,
       x.info?.length ? h("p", { class: "small" }, x.info.join(" · ")) : null,

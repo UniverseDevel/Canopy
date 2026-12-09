@@ -79,16 +79,22 @@ func TestTraceAcrossDomains(t *testing.T) {
 	}
 }
 
-func TestTraceThroughBorderGateways(t *testing.T) {
-	objs := secondSite(true)
-	// DCI: leaf02 eth1/3 and leaf03 eth1/3 to the same unmanaged router, as
-	// the gateways' interconnect ports
-	dci := func(name, dev, peerPort string) k8s.Object {
-		o := addr(iface(name, dev, "eth1/3", ""), "10.255.255.1/30")
+// withDCI links both border gateways' eth1/3 to one unmanaged router, as
+// their interconnect ports, with OSPF towards it on leaf02.
+func withDCI(objs []k8s.Object) []k8s.Object {
+	dci := func(name, dev, peerPort, a string) k8s.Object {
+		o := addr(iface(name, dev, "eth1/3", ""), a)
 		o.Annotations = map[string]string{NeighborRawAnnotation: "dci01::" + peerPort}
 		return o
 	}
-	objs = append(objs, dci("leaf02-eth1-3", "leaf02", "e1-1"), dci("leaf03-eth1-3", "leaf03", "e1-2"))
+	objs = append(objs, dci("leaf02-eth1-3", "leaf02", "e1-1", "10.255.255.1/30"), dci("leaf03-eth1-3", "leaf03", "e1-2", "10.255.255.5/30"),
+		obj("OSPF", "leaf02-dci", "leaf02", map[string]any{"instance": "DCI", "interfaceRefs": []any{map[string]any{"name": "leaf02-eth1-3", "area": "0.0.0.0"}}},
+			map[string]any{"neighbors": []any{map[string]any{"address": "10.255.255.2", "routerId": "10.255.0.1", "adjacencyState": "Full", "interfaceRef": ref("leaf02-eth1-3")}}}))
+	return objs
+}
+
+// gateways points the border gateways at their DCI ports and VTEPs.
+func gateways(objs []k8s.Object) []k8s.Object {
 	for i := range objs {
 		if objs[i].Kind == "BorderGateway" {
 			dev := objs[i].Spec["deviceRef"].(map[string]any)["name"].(string)
@@ -96,24 +102,79 @@ func TestTraceThroughBorderGateways(t *testing.T) {
 			objs[i].Spec["sourceInterfaceRef"] = ref(dev + "-lo1")
 		}
 	}
-	g := Build(objs, nil)
+	return objs
+}
+
+func traceNodes(p []*Hop) (nodes, wraps string) {
+	var n, w []string
+	for _, h := range p {
+		n = append(n, nodeShort(h.Node))
+		w = append(w, h.Wrap)
+	}
+	return strings.Join(n, ","), strings.Join(w, ",")
+}
+
+func TestTraceThroughBorderGateways(t *testing.T) {
+	g := Build(gateways(withDCI(secondSite(true))), nil)
 	upAll(g)
 	tr := g.TraceFrame(100010, TraceEnd{Node: "lab/leaf01", Port: "eth1/10"}, TraceEnd{Node: "lab/leaf03", Port: "eth1/10"})
 	if tr.Kind != "multisite" || len(tr.Paths) == 0 {
 		t.Fatalf("trace = %s %q", tr.Kind, tr.Blocked)
 	}
-	var nodes, wraps []string
-	for _, h := range tr.Paths[0] {
-		nodes = append(nodes, nodeShort(h.Node))
-		wraps = append(wraps, h.Wrap)
-	}
 	// leaf01 wraps, spine01 transits, leaf02 (BGW) re-wraps, the DCI router
 	// routes, leaf03 (BGW, the destination) unwraps
-	if strings.Join(nodes, ",") != "leaf01,spine01,leaf02,dci01,leaf03" {
-		t.Errorf("nodes = %v", nodes)
+	nodes, wraps := traceNodes(tr.Paths[0])
+	if nodes != "leaf01,spine01,leaf02,dci01,leaf03" || wraps != "encap,,reencap,,decap" {
+		t.Errorf("nodes = %s, wraps = %s", nodes, wraps)
 	}
-	if strings.Join(wraps, ",") != "encap,,reencap,,decap" {
-		t.Errorf("wraps = %v", wraps)
+	if !strings.Contains(tr.Paths[0][1].Action, "(OSPF)") {
+		t.Errorf("transit = %q", tr.Paths[0][1].Action)
+	}
+	// the OSPF neighbor towards the DCI is the router the cabling names, not a
+	// second node named by its router ID
+	if s := session(t, g, "ospf", "lab/leaf02", "ext:dci01"); s.Link == "" {
+		t.Errorf("DCI adjacency = %+v", s)
+	}
+	for _, n := range g.Externals {
+		if strings.Contains(n.ID, "10.255") {
+			t.Errorf("external named by address: %s", n.ID)
+		}
+	}
+}
+
+func TestTraceOverISIS(t *testing.T) {
+	g := Build(gateways(withDCI(withISIS(secondSite(true), level2))), nil)
+	tr := g.TraceFrame(100010, TraceEnd{Node: "lab/leaf01", Port: "eth1/10"}, TraceEnd{Node: "lab/leaf03", Port: "eth1/10"})
+	if tr.Kind != "multisite" || len(tr.Paths) == 0 {
+		t.Fatalf("trace = %s %q", tr.Kind, tr.Blocked)
+	}
+	if nodes, _ := traceNodes(tr.Paths[0]); nodes != "leaf01,spine01,leaf02,dci01,leaf03" {
+		t.Errorf("nodes = %s", nodes)
+	}
+	if !strings.Contains(tr.Paths[0][1].Action, "(IS-IS)") {
+		t.Errorf("transit = %q", tr.Paths[0][1].Action)
+	}
+	note := false
+	for _, n := range tr.Notes {
+		note = note || strings.Contains(n, "only inferred")
+	}
+	if !note {
+		t.Errorf("notes = %v", tr.Notes)
+	}
+}
+
+func TestTraceSaysWhatIsMissing(t *testing.T) {
+	from, to := TraceEnd{Node: "lab/leaf01", Port: "eth1/10"}, TraceEnd{Node: "lab/leaf03", Port: "eth1/10"}
+	// spine01-leaf02 isn't reported up: no way from leaf01 to its gateway
+	g := Build(gateways(withDCI(secondSite(true))), nil)
+	if tr := g.TraceFrame(100010, from, to); !strings.Contains(tr.Blocked, "no underlay path from leaf01 to leaf02 (its border gateway)") {
+		t.Errorf("leg = %q", tr.Blocked)
+	}
+	// no cabling to the DCI
+	g = Build(gateways(secondSite(true)), nil)
+	upAll(g)
+	if tr := g.TraceFrame(100010, from, to); !strings.Contains(tr.Blocked, "no DCI between the border gateways: leaf02 and leaf03 have no interconnect port") {
+		t.Errorf("dci = %q", tr.Blocked)
 	}
 }
 

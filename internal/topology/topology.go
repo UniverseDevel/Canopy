@@ -30,7 +30,7 @@ type Graph struct {
 	Resources []*Resource `json:"resources"` // every object but Devices, placed
 	Kinds     []KindInfo  `json:"kinds"`     // every served kind, also those with no objects
 	Skipped   []string    `json:"skipped,omitempty"`
-	Sessions  []*Session  `json:"sessions"` // routing layer: BGP sessions, OSPF adjacencies
+	Sessions  []*Session  `json:"sessions"` // routing layer: BGP sessions, OSPF and IS-IS adjacencies
 	Segments  []*Segment  `json:"segments"` // overlay layer: VNIs
 }
 

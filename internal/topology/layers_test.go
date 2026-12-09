@@ -322,3 +322,81 @@ func portByName(t *testing.T, g *Graph, dev, name string) *Port {
 	t.Fatalf("no port %s on %s", name, dev)
 	return nil
 }
+
+// withISIS swaps the fabric's OSPF for IS-IS (level 2, area 49.0001), as the
+// operator reports it: conditions only, no neighbors.
+func withISIS(objs []k8s.Object, level func(dev string) string) []k8s.Object {
+	var out []k8s.Object
+	for _, o := range objs {
+		if o.Kind != "OSPF" {
+			out = append(out, o)
+		}
+	}
+	isis := func(dev, sys string, ifs ...string) k8s.Object {
+		var refs []any
+		for _, i := range ifs {
+			refs = append(refs, ref(i))
+		}
+		return obj("ISIS", dev+"-isis", dev, map[string]any{"instance": "UNDERLAY", "type": level(dev),
+			"networkEntityTitle": "49.0001.0100.0000." + sys + ".00", "interfaceRefs": refs}, nil)
+	}
+	return append(out,
+		isis("spine01", "0001", "spine01-lo0", "spine01-eth1-1", "spine01-eth1-2"),
+		isis("leaf01", "0011", "leaf01-lo0", "leaf01-eth1-1"),
+		isis("leaf02", "0012", "leaf02-lo0", "leaf02-eth1-1"))
+}
+
+func level2(string) string { return "Level2" }
+
+func TestISISAdjacencies(t *testing.T) {
+	g := Build(withISIS(fabric(), level2), nil)
+	s := session(t, g, "isis", "lab/spine01", "lab/leaf01")
+	if s.State != SessionInferred || s.Link == "" || s.A.Res == "" || s.B.Res == "" {
+		t.Errorf("spine01-leaf01 = %+v", s)
+	}
+	if !contains(s.Info, "Level2") || !contains(s.Info, "instance UNDERLAY") {
+		t.Errorf("info = %v", s.Info)
+	}
+	for _, x := range g.Sessions {
+		if x.Proto == "ospf" {
+			t.Errorf("OSPF adjacency without OSPF: %+v", x)
+		}
+	}
+	// level 1 against level 2: no adjacency
+	g = Build(withISIS(fabric(), func(dev string) string {
+		if dev == "leaf02" {
+			return "Level1"
+		}
+		return "Level2"
+	}), nil)
+	if s := session(t, g, "isis", "lab/spine01", "lab/leaf02"); s.State != SessionMissing || !strings.Contains(s.Detail, "levels don't match") {
+		t.Errorf("level mismatch = %s %q", s.State, s.Detail)
+	}
+	// IS-IS not ready on one end: can't infer
+	objs := withISIS(fabric(), level2)
+	for i := range objs {
+		if objs[i].Kind == "ISIS" && objs[i].Name == "leaf01-isis" {
+			objs[i].Status["conditions"] = []any{cond("Ready", "False", "Error")}
+		}
+	}
+	g = Build(objs, nil)
+	if s := session(t, g, "isis", "lab/spine01", "lab/leaf01"); s.State != SessionUnknown || !strings.Contains(s.Detail, "IS-IS on leaf01 isn't ready") {
+		t.Errorf("not ready = %s %q", s.State, s.Detail)
+	}
+}
+
+func TestISISLevels(t *testing.T) {
+	for _, c := range []struct {
+		la, na, lb, nb string
+		ok             bool
+	}{
+		{"Level2", "", "Level1-2", "", true},
+		{"Level1", "49.0001.0100.0000.0001.00", "Level1-2", "49.0001.0100.0000.0002.00", true},
+		{"Level1", "49.0001.0100.0000.0001.00", "Level1", "49.0002.0100.0000.0002.00", false},
+		{"Level1", "", "Level2", "", false},
+	} {
+		if got := isisLevels(c.la, c.na, c.lb, c.nb) == ""; got != c.ok {
+			t.Errorf("%+v: ok = %v", c, got)
+		}
+	}
+}

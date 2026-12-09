@@ -18,27 +18,30 @@ const (
 	SessionMissing = "missing" // intended by both ends' config, not reported by either
 	SessionPartial = "partial" // configured on one end only, the other end is a Device
 	SessionUnknown = "unknown" // configured, no state reported
+	// SessionInferred: IS-IS, whose objects report no adjacencies; both ends'
+	// config is applied and the link is up, so it is most likely up.
+	SessionInferred = "inferred"
 )
 
-// Session is a routing adjacency: a BGP session or an OSPF adjacency.
+// Session is a routing adjacency: a BGP session or an OSPF or IS-IS adjacency.
 type Session struct {
 	ID      string     `json:"id"`
-	Proto   string     `json:"proto"` // bgp, ospf
+	Proto   string     `json:"proto"` // bgp, ospf, isis
 	A       SessionEnd `json:"a"`
 	B       SessionEnd `json:"b"`
 	State   string     `json:"state"`
 	Detail  string     `json:"detail,omitempty"`
 	Info    []string   `json:"info,omitempty"` // address families, area, iBGP/eBGP, ...
-	Link    string     `json:"link,omitempty"` // OSPF: the physical link it runs over
+	Link    string     `json:"link,omitempty"` // OSPF, IS-IS: the physical link it runs over
 	Sources []string   `json:"sources"`
 }
 
 // SessionEnd is one end of a session.
 type SessionEnd struct {
 	Node    string `json:"node"`              // Device or External ID
-	Res     string `json:"res,omitempty"`     // BGPPeer or OSPF object on this end
+	Res     string `json:"res,omitempty"`     // BGPPeer, OSPF or ISIS object on this end
 	Address string `json:"address,omitempty"` // local address
-	Port    string `json:"port,omitempty"`    // OSPF: the interface
+	Port    string `json:"port,omitempty"`    // OSPF, IS-IS: the interface
 	ASN     int64  `json:"asn,omitempty"`
 	State   string `json:"state,omitempty"` // as this end reports it (Established, Full, ...)
 	Role    string `json:"role,omitempty"`  // "route reflector" when this end reflects to the other
@@ -199,6 +202,7 @@ func (b *builder) layers() {
 	b.routing()
 	b.bgpSessions()
 	b.ospfSessions()
+	b.isisSessions()
 	b.overlay()
 	b.segments()
 	for _, s := range b.sessions {
@@ -465,6 +469,19 @@ func (b *builder) behind(d *Device, ip netip.Addr) string {
 	return ""
 }
 
+// farExternal is the unmanaged node at the other end of a port's link, if the
+// port has one.
+func (b *builder) farExternal(local Endpoint) (Endpoint, bool) {
+	for _, l := range b.links {
+		for _, e := range [][2]Endpoint{{l.A, l.B}, {l.B, l.A}} {
+			if e[0].Node == local.Node && PortKey(e[0].Port) == PortKey(local.Port) && strings.HasPrefix(e[1].Node, "ext:") {
+				return Endpoint{Node: e[1].Node, Port: e[1].Port}, true
+			}
+		}
+	}
+	return Endpoint{}, false
+}
+
 func mergeEnd(have, add SessionEnd) SessionEnd {
 	if have.Res == "" {
 		have.Res = add.Res
@@ -544,6 +561,9 @@ func (b *builder) ospfSessions() {
 			var remote Endpoint
 			if ip, err := netip.ParseAddr(str(m, "address")); err == nil && b.addrs[ip] != nil {
 				remote = Endpoint{Node: b.addrs[ip].dev.ID, Port: b.addrs[ip].port.Name}
+			} else if far, ok := b.farExternal(local); ok {
+				// the unmanaged router the cabling (LLDP, labels) already names
+				remote = far
 			} else {
 				remote = Endpoint{Node: b.external(firstNonEmpty(str(m, "routerId"), str(m, "address")), "", "").ID, Port: str(m, "address")}
 			}
@@ -573,6 +593,97 @@ func (b *builder) ospfSessions() {
 	}
 }
 
+// isisSessions makes IS-IS adjacencies where both ends of a physical link are
+// in IS-IS. The operator reports no IS-IS neighbors, so the state can only be
+// inferred: both IS-IS objects ready, both ports up, the cabling not wrong.
+func (b *builder) isisSessions() {
+	type isisPort struct {
+		res, inst, level, net string
+		ready                 bool
+	}
+	ports := map[string]isisPort{} // Interface ID -> its IS-IS settings
+	for _, r := range b.objs("ISIS") {
+		p := isisPort{res: r.ID, inst: firstNonEmpty(str(r.Spec, "instance"), r.Name), level: str(r.Spec, "type"),
+			net: str(r.Spec, "networkEntityTitle"), ready: r.Ready == "True"}
+		for _, x := range list(r.Spec, "interfaceRefs") {
+			m, _ := x.(map[string]any)
+			ports[ResourceID("Interface", r.Namespace, str(m, "name"))] = p
+		}
+	}
+	for _, l := range b.links {
+		pa, oka := ports[l.A.Iface]
+		pb, okb := ports[l.B.Iface]
+		if !oka || !okb {
+			continue
+		}
+		s := &Session{ID: sessionKey("isis", l.A.Node+"|"+PortKey(l.A.Port), l.B.Node+"|"+PortKey(l.B.Port)), Proto: "isis", Link: l.ID,
+			A:       SessionEnd{Node: l.A.Node, Port: l.A.Port, Res: pa.res, Address: b.portAddr(l.A)},
+			B:       SessionEnd{Node: l.B.Node, Port: l.B.Port, Res: pb.res, Address: b.portAddr(l.B)},
+			Sources: []string{fmt.Sprintf("IS-IS on both ends of link %s %s — %s %s", nodeShort(l.A.Node), l.A.Port, nodeShort(l.B.Node), l.B.Port)}}
+		s.Info = []string{"instance " + pa.inst}
+		if pa.level == pb.level {
+			s.Info = append(s.Info, pa.level)
+		} else {
+			s.Info = append(s.Info, pa.level+" / "+pb.level)
+		}
+		if pa.net != "" || pb.net != "" {
+			s.Info = append(s.Info, "NET "+firstNonEmpty(pa.net, "?")+" / "+firstNonEmpty(pb.net, "?"))
+		}
+		var why []string
+		if reason := isisLevels(pa.level, pa.net, pb.level, pb.net); reason != "" {
+			s.State, s.Detail = SessionMissing, reason
+		} else {
+			for _, x := range []struct {
+				node string
+				p    isisPort
+				e    Endpoint
+			}{{l.A.Node, pa, l.A}, {l.B.Node, pb, l.B}} {
+				if !x.p.ready {
+					why = append(why, fmt.Sprintf("IS-IS on %s isn't ready", nodeShort(x.node)))
+				}
+				if at := b.ifaces[x.e.Iface]; at == nil || at.port.Iface.Operational != "True" {
+					why = append(why, fmt.Sprintf("%s %s isn't up", nodeShort(x.node), x.e.Port))
+				}
+			}
+			if l.State == LinkMismatch {
+				why = append(why, "LLDP sees a different neighbor on the link")
+			}
+			if len(why) == 0 {
+				s.State = SessionInferred
+				s.Detail = "the operator reports no IS-IS adjacencies: inferred from IS-IS ready on both ends and the link up"
+			} else {
+				s.State, s.Detail = SessionUnknown, strings.Join(why, "; ")
+			}
+		}
+		b.sessions[s.ID] = s
+	}
+}
+
+// isisLevels says why two IS-IS ends can't form an adjacency, or "".
+// Level 2 needs both ends in level 2; level 1 also needs the same area.
+func isisLevels(la, neta, lb, netb string) string {
+	has := func(level, want string) bool { return level == "" || level == "Level1-2" || level == want }
+	if has(la, "Level2") && has(lb, "Level2") {
+		return ""
+	}
+	if has(la, "Level1") && has(lb, "Level1") {
+		if aa, ab := isisArea(neta), isisArea(netb); aa != "" && ab != "" && aa != ab {
+			return fmt.Sprintf("level 1 only, in different areas (%s and %s)", aa, ab)
+		}
+		return ""
+	}
+	return fmt.Sprintf("levels don't match (%s and %s)", la, lb)
+}
+
+// isisArea is the area of a NET: all but the system ID (3 groups) and the selector.
+func isisArea(net string) string {
+	parts := strings.Split(net, ".")
+	if len(parts) < 5 {
+		return ""
+	}
+	return strings.Join(parts[:len(parts)-4], ".")
+}
+
 func (b *builder) portAddr(e Endpoint) string {
 	if at := b.ifaces[e.Iface]; at != nil && len(at.port.Iface.IPv4) > 0 {
 		return strings.SplitN(at.port.Iface.IPv4[0], "/", 2)[0]
@@ -592,6 +703,9 @@ func nodeShort(id string) string {
 
 // judgeSession sets a session's state from its ends.
 func judgeSession(s *Session) {
+	if s.Proto == "isis" {
+		return // judged from config and health when it was made
+	}
 	up := map[string]bool{"Established": true, "Full": true, "Up": true}
 	reported, allUp := 0, true
 	for _, e := range []SessionEnd{s.A, s.B} {
