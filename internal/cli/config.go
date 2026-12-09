@@ -231,7 +231,7 @@ func newSnapshotCmd(g *globals) *cobra.Command {
 			}
 			return g.result(cmd, l, func(w io.Writer) {
 				for _, m := range l {
-					fmt.Fprintf(w, "%-40s %-20s %s  %d leaves  %s\n", m.Name, m.Device, m.Time.Local().Format("2006-01-02 15:04"), m.Leaves, strings.Join(m.Paths, " "))
+					fmt.Fprintf(w, "%-40s %-20s %s  %d leaves  %s\n", m.Name, m.Device, m.Time.Local().Format("2006-01-02T15:04:05"), m.Leaves, strings.Join(m.Paths, " "))
 				}
 			})
 		},

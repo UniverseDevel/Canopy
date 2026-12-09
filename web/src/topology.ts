@@ -7,7 +7,7 @@
 import { SCOPED_TOPO, scoped } from "./profile";
 import { fileName, picture, png, save } from "./svgexport";
 import { api, ApiError, EditResult, ObjRef, opApi, TraceEnd, TraceResult, OpOptions, TopoDevice, TopoExternal, TopoGraph, TopoIface, TopoLink, TopoPort, TopoResource, TopoSegment, TopoSession } from "./api";
-import { append, clear, h, modal, toast, type Child } from "./dom";
+import { append, clear, h, isoTime, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
 import { stringify } from "./json";
@@ -384,7 +384,7 @@ export function topologyTab(ctx: TopoContext) {
       revNs = nsSel.value;
       context = r.context;
       if (r.unchanged || !r.graph) {
-        status.textContent = `${context} · ${new Date(r.time).toLocaleTimeString()}`;
+        status.textContent = `${context} · ${isoTime(r.time)}`;
         return;
       }
       for (const d of r.graph.devices) namespaces.add(d.namespace);
@@ -392,7 +392,7 @@ export function topologyTab(ctx: TopoContext) {
       fillNamespaces();
       diff(r.graph);
       graph = r.graph;
-      status.textContent = `${context} · ${new Date(r.time).toLocaleTimeString()}`;
+      status.textContent = `${context} · ${isoTime(r.time)}`;
       fillKeys();
       draw();
       renderSide();
@@ -2541,7 +2541,7 @@ export function topologyTab(ctx: TopoContext) {
     const c = cmpOf(r.id);
     if (!c) return null;
     return section("Compared with the device",
-      h("p", { class: "small" }, cmpTag(c), " ", `${c.at.toLocaleTimeString()}`, c.detail ? h("div", { class: "muted small" }, c.detail) : null),
+      h("p", { class: "small" }, cmpTag(c), " ", isoTime(c.at), c.detail ? h("div", { class: "muted small" }, c.detail) : null),
       c.leaves.length ? h("table", { class: "topo-table" }, h("tr", {}, ...["Path", "Expected", "On the device", ""].map((x) => h("th", {}, x))),
         ...c.leaves.map((l) => h("tr", {}, h("td", { class: "mono small" }, l.path), h("td", { class: "mono small" }, short(l.expected)),
           h("td", { class: "mono small" + (l.status === "skipped" ? " muted" : "") }, short(l.actual)),
@@ -2607,7 +2607,7 @@ export function topologyTab(ctx: TopoContext) {
     clear(changesBox);
     if (!recent.length) return;
     append(changesBox, h("h4", {}, "Recent changes"),
-      h("div", { class: "topo-list small" }, ...recent.map((c) => h("div", { title: c.full }, h("span", { class: "muted" }, c.time.toLocaleTimeString() + " "), c.text))));
+      h("div", { class: "topo-list small" }, ...recent.map((c) => h("div", { title: c.full }, h("span", { class: "muted" }, isoTime(c.time) + " "), c.text))));
   }
 
   return {

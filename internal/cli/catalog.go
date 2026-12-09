@@ -153,7 +153,7 @@ func newModelsCatalogCmd(g *globals) *cobra.Command {
 					if r.Enriched {
 						how = "parsed"
 					}
-					fmt.Fprintf(w, "%-11s %-24s %5d modules  %-10s %s\n", r.Source, r.Version, r.Files, how, r.IndexedAt.Local().Format("2006-01-02 15:04"))
+					fmt.Fprintf(w, "%-11s %-24s %5d modules  %-10s %s\n", r.Source, r.Version, r.Files, how, r.IndexedAt.Local().Format("2006-01-02T15:04:05"))
 				}
 			})
 		},

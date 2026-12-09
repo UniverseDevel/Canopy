@@ -107,3 +107,18 @@ export function secretInput(attrs: Record<string, string | undefined> = {}): HTM
   });
   return el;
 }
+
+// ISO 8601 dates and times in local time: 2026-12-09, 13:05:09, 2026-12-09T13:05:09.
+const p2 = (n: number) => String(n).padStart(2, "0");
+const asDate = (t: Date | string | number) => (t instanceof Date ? t : new Date(t));
+export function isoDate(t: Date | string | number): string {
+  const d = asDate(t);
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+}
+export function isoTime(t: Date | string | number): string {
+  const d = asDate(t);
+  return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+}
+export function isoDateTime(t: Date | string | number): string {
+  return `${isoDate(t)}T${isoTime(t)}`;
+}

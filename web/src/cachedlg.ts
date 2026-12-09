@@ -2,7 +2,7 @@
 // that aren't needed, and storing identical files once.
 
 import { CacheInfo, cacheApi, ModelSource } from "./api";
-import { append, clear, h, modal, toast } from "./dom";
+import { append, clear, h, isoDate, modal, toast } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
 
@@ -32,7 +32,7 @@ export async function openCacheDialog(ctx: CacheContext) {
     summary.textContent = `${info.sets.length} downloaded set${info.sets.length === 1 ? "" : "s"}, ${humanBytes(info.bytes)}, in ${info.dir}`;
     const sh = info.share;
     shareNote.textContent = sh && sh.linked
-      ? `${sh.linked} files are stored once and shared between sets (last run ${new Date(sh.time).toLocaleDateString()}). Sizes below count shared files in every set.`
+      ? `${sh.linked} files are stored once and shared between sets (last run ${isoDate(sh.time)}). Sizes below count shared files in every set.`
       : "Many releases contain the same files. Sharing stores each identical file once (hard links); Canopy never edits cached files, so nothing else changes.";
     if (!info.sets.length) { host.append(h("p", { class: "muted small pad" }, "Nothing downloaded yet.")); return; }
     const inUse = ctx.loaded();
@@ -45,7 +45,7 @@ export async function openCacheDialog(ctx: CacheContext) {
           h("td", { class: "mono", title: s.dir }, s.version),
           h("td", {}, String(s.files)),
           h("td", {}, humanBytes(s.bytes)),
-          h("td", {}, new Date(s.downloaded).toLocaleDateString()),
+          h("td", {}, isoDate(s.downloaded)),
           h("td", { class: "actions" }, h("button", { class: "small", title: "Delete from the cache; it is downloaded again when needed", onclick: async () => {
             try {
               await cacheApi.remove(s);

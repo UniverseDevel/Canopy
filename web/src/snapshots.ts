@@ -2,7 +2,7 @@
 // snapshots or a snapshot with the device now.
 
 import { Session, SnapMeta, snapApi } from "./api";
-import { append, clear, field, h, toast } from "./dom";
+import { append, clear, field, h, isoDateTime, toast } from "./dom";
 import { help } from "./help";
 import { errText, renderDiff } from "./config";
 
@@ -63,7 +63,7 @@ export function snapshotsTab(ctx: SnapContext) {
       list.append(h("div", { class: "snap" }, cb,
         h("div", { class: "snap-main" },
           h("div", { class: "snap-name" }, m.name),
-          h("div", { class: "muted small" }, `${m.device} · ${new Date(m.time).toLocaleString()} · ${m.leaves} leaves · ${m.type}${m.note ? " · " + m.note : ""}`),
+          h("div", { class: "muted small" }, `${m.device} · ${isoDateTime(m.time)} · ${m.leaves} leaves · ${m.type}${m.note ? " · " + m.note : ""}`),
           h("div", { class: "muted small mono snap-paths", title: m.paths.join("\n") }, m.paths.join("  "))),
         h("button", { class: "small", title: "Compare with the device now (same paths)", onclick: () => compare(m.name, "") }, "vs now"),
         h("button", { class: "small icon", title: "Delete", onclick: async () => {

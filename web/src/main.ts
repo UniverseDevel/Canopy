@@ -9,7 +9,7 @@ import { openCacheDialog } from "./cachedlg";
 import { fixturesTab } from "./fixtures";
 import { topologyTab } from "./topology";
 import { adoptUnscoped, deviceKey, moveKeys, SCOPED_MAIN, scoped, setCurrentProfile } from "./profile";
-import { $, append, clear, copyText, field, h, modal, secretInput, toast } from "./dom";
+import { $, append, clear, copyText, field, h, isoDateTime, modal, secretInput, toast } from "./dom";
 import { Num, stringify } from "./json";
 import { VirtualList } from "./vlist";
 
@@ -516,7 +516,7 @@ function renderDevices() {
         d.state === "err" && d.error ? h("div", { class: "err small dev-sub dev-err", title: d.error + "\n\nClick for the full error in the Console" },
           h("button", { class: "link small", onclick: (ev: Event) => { ev.stopPropagation(); consoleUI.reveal(); } }, "Failed: see Console"), " ", d.error) : null),
       edit, btn);
-    row.title = [d.description, d.preset?.lastSeen ? `last connected ${new Date(d.preset.lastSeen.time).toLocaleString()}` : ""].filter(Boolean).join("\n");
+    row.title = [d.description, d.preset?.lastSeen ? `last connected ${isoDateTime(d.preset.lastSeen.time)}` : ""].filter(Boolean).join("\n");
     row.addEventListener("click", () => selectDevice(d));
     row.addEventListener("dblclick", () => { if (d.state === "off" || d.state === "err") connectDevice(d); });
     deviceList.append(row);

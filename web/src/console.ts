@@ -3,7 +3,7 @@
 // survives a page reload; it is also appended to audit.jsonl.
 
 import { AuditEntry, auditApi } from "./api";
-import { clear, copyText, h } from "./dom";
+import { clear, copyText, h, isoTime } from "./dom";
 import { help } from "./help";
 
 export interface ConsoleContext {
@@ -50,7 +50,7 @@ export function auditConsole(ctx: ConsoleContext) {
   const row = (e: AuditEntry) => {
     const c = cmd(e);
     return h("div", { class: "centry" + (e.ok ? "" : " bad") },
-      h("span", { class: "ctime muted" }, new Date(e.time).toLocaleTimeString()),
+      h("span", { class: "ctime muted" }, isoTime(e.time)),
       h("span", { class: "cact act-" + e.action }, e.action),
       h("span", { class: "cdev" }, e.device ?? ""),
       h("span", { class: "csum", title: e.summary ?? "" }, e.summary ?? ""),
