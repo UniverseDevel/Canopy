@@ -311,3 +311,33 @@ func TestSilentNeighborIsUnknown(t *testing.T) {
 		t.Errorf("dci link = %s %q", l.State, l.Detail)
 	}
 }
+
+func TestOwner(t *testing.T) {
+	// an EVPNInterconnect makes an OSPF with a generated name, owned by it
+	// (the controller) and by the Device; an orphan points at a missing owner
+	ic := k8s.Object{Group: "nx.overlay." + k8s.Group, Kind: "EVPNInterconnect", Namespace: "lab", Name: "dci-az1"}
+	ospf := k8s.Object{Group: k8s.Group, Kind: "OSPF", Namespace: "lab", Name: "underlay-6a60",
+		Spec:   map[string]any{"deviceRef": map[string]any{"name": "leaf01"}},
+		Owners: []k8s.Owner{{Kind: "Device", Name: "leaf01"}, {Kind: "EVPNInterconnect", Name: "dci-az1", Controller: true}}}
+	orphan := k8s.Object{Group: k8s.Group, Kind: "OSPF", Namespace: "lab", Name: "underlay-9f00",
+		Owners: []k8s.Owner{{Kind: "EVPNInterconnect", Name: "gone"}}}
+	plain := k8s.Object{Group: k8s.Group, Kind: "OSPF", Namespace: "lab", Name: "mine",
+		Owners: []k8s.Owner{{Kind: "Device", Name: "leaf01"}}}
+	g := Build([]k8s.Object{device("leaf01", "leaf01"), ic, ospf, orphan, plain}, nil)
+	by := map[string]*Resource{}
+	for _, r := range g.Resources {
+		by[r.Name] = r
+	}
+	if o := by["underlay-6a60"].Owner; o == nil || o.Kind != "EVPNInterconnect" || o.Name != "dci-az1" || !o.Resolved || o.Target != "EVPNInterconnect/lab/dci-az1" {
+		t.Errorf("owner: %+v", o)
+	}
+	if by["underlay-6a60"].Device != "lab/leaf01" {
+		t.Errorf("device: %q", by["underlay-6a60"].Device)
+	}
+	if o := by["underlay-9f00"].Owner; o == nil || o.Name != "gone" || o.Resolved {
+		t.Errorf("missing owner: %+v", o)
+	}
+	if o := by["mine"].Owner; o != nil {
+		t.Errorf("a Device owner is no owner here: %+v", o)
+	}
+}

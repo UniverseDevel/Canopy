@@ -38,6 +38,16 @@ type Object struct {
 	// its last-applied annotation), so likely kept in files that a later apply
 	// would restore.
 	KubectlApplied bool `json:"kubectlApplied,omitempty"`
+	// Owners: metadata.ownerReferences, the objects that created this one
+	// (an EVPNInterconnect for the OSPF and Interfaces it makes).
+	Owners []Owner `json:"owners,omitempty"`
+}
+
+// Owner is one owner reference; owners are in the object's namespace.
+type Owner struct {
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	Controller bool   `json:"controller,omitempty"`
 }
 
 // operatorGroup reports whether a group belongs to network-operator.
@@ -136,6 +146,9 @@ func toObject(k GroupKind, u *unstructured.Unstructured) Object {
 			}
 			o.Annotations[key] = v
 		}
+	}
+	for _, r := range u.GetOwnerReferences() {
+		o.Owners = append(o.Owners, Owner{Kind: r.Kind, Name: r.Name, Controller: r.Controller != nil && *r.Controller})
 	}
 	o.Spec, _ = u.Object["spec"].(map[string]any)
 	o.Status, _ = u.Object["status"].(map[string]any)

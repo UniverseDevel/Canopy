@@ -251,6 +251,7 @@ export interface TopoResource {
   id: string; group: string; kind: string; namespace: string; name: string; category: string; device?: string; via?: string;
   ready: string; reason?: string; message?: string; paused: boolean; labels?: Record<string, string>; annotations?: Record<string, string>;
   spec?: Record<string, unknown>; status?: Record<string, unknown>; conditions?: Condition[]; refs?: TopoRef[]; refBy?: string[];
+  owner?: TopoRef; // the object that created it (not a Device)
   fromFiles?: boolean;
 }
 export interface TopoGraph {

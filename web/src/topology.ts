@@ -129,7 +129,7 @@ export function topologyTab(ctx: TopoContext) {
   let fingerprints: Map<string, string> | null = null;
   let revision = "", revNs = ""; // the server's watch revision of the graph shown
   let changed = new Map<string, number>(); // element key -> time it changed
-  const recent: { time: Date; text: string; key: string }[] = [];
+  const recent: { time: Date; text: string; full: string; key: string }[] = [];
   // the load under way, and which cluster it is for (profileChanged moves on)
   let inflight: Promise<void> | null = null, inflightGen = -1, gen = 0;
   let timer = 0;
@@ -465,14 +465,26 @@ export function topologyTab(ctx: TopoContext) {
     return m;
   }
 
-  function describe(key: string, g: TopoGraph): string {
+  function describe(key: string, g: TopoGraph, full = false): string {
     const [t, rest] = [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)];
     if (t === "dev") return `Device ${rest}`;
     if (t === "port") { const [d, p] = rest.split("|"); return `${d.split("/")[1]} ${p}`; }
     if (t === "link") { const l = g.links.find((x) => x.id === rest); return l ? `link ${epText(l.a)} — ${epText(l.b)}${l.state ? ": " + l.state : ""}` : "link"; }
     if (t === "sess") { const x = g.sessions.find((y) => y.id === rest); return x ? `${x.proto.toUpperCase()} ${nodeName(x.a.node)} — ${nodeName(x.b.node)}: ${x.state}` : "session"; }
     if (t === "seg") return `VNI ${rest.replace("vni:", "")}`;
+    if (t === "res") { const r = g.resources.find((x) => x.id === rest); if (r) return resText(r, g, full); }
     return rest.replace(/\/[^/]+\//, " ");
+  }
+
+  // An operator object in the change log: kind and name, and what it belongs
+  // to, so objects with generated names (underlay-<hash>) can be told apart:
+  // "OSPF underlay-d21358a2… (from EVPNInterconnect dci-az2, on cis-az2-leaf01)".
+  // Short: a long hash in the name is cut to 8 characters.
+  function resText(r: TopoResource, g: TopoGraph, full: boolean): string {
+    const name = full ? r.name : r.name.replace(/([0-9a-f]{8})[0-9a-f]{8,}$/, "$1…");
+    const dev = r.device ? (g.devices.find((d) => d.id === r.device)?.name ?? r.device.split("/").pop()) : "";
+    const parts = [r.owner ? `from ${r.owner.kind ?? "?"} ${r.owner.name}` : "", dev ? `on ${dev}` : ""].filter(Boolean);
+    return `${r.kind} ${name}` + (parts.length ? ` (${parts.join(", ")})` : "");
   }
 
   function diff(next: TopoGraph) {
@@ -480,13 +492,15 @@ export function topologyTab(ctx: TopoContext) {
     if (fingerprints) {
       const now = Date.now();
       const prevGraph = graph!;
+      // the full text (whole names) shows on hover
+      const note = (what: string, k: string, g: TopoGraph) => recent.unshift({ time: new Date(), text: what + " " + describe(k, g), full: what + " " + describe(k, g, true), key: k });
       for (const [k, v] of np) {
         const old = fingerprints.get(k);
-        if (old === undefined) { changed.set(k, now); recent.unshift({ time: new Date(), text: "added " + describe(k, next), key: k }); }
-        else if (old !== v) { changed.set(k, now); recent.unshift({ time: new Date(), text: "changed " + describe(k, next), key: k }); }
+        if (old === undefined) { changed.set(k, now); note("added", k, next); }
+        else if (old !== v) { changed.set(k, now); note("changed", k, next); }
       }
       for (const k of fingerprints.keys()) {
-        if (!np.has(k)) recent.unshift({ time: new Date(), text: "removed " + describe(k, prevGraph), key: k });
+        if (!np.has(k)) note("removed", k, prevGraph);
       }
       recent.splice(40);
     }
@@ -2573,6 +2587,7 @@ export function topologyTab(ctx: TopoContext) {
       controlsFor(r),
       kv([["Group", r.group], ["Category", CAT_LABEL[r.category] ?? r.category], ["Namespace", r.namespace],
         ["Device", d ? goNode(d.id) : "—"], ["Attached via", r.via ? goRes(r.via) : ""],
+        ["Owned by", !r.owner ? "" : r.owner.target ? goRes(r.owner.target) : h("span", {}, `${r.owner.kind ?? "?"} ${r.owner.name} `, tag("missing", "tag-warn"))],
         ["Not ready", r.ready !== "True" ? [r.reason, r.message].filter(Boolean).join(": ") : ""]]),
       d ? h("div", { class: "row" }, h("button", { class: "small", onclick: () => ctx.openDevice(d.namespace, d.name) }, "Open Device in Resources")) : null,
       r.refs?.length ? section("Refers to", h("table", { class: "topo-table" }, ...r.refs.map((x) => h("tr", {},
@@ -2592,7 +2607,7 @@ export function topologyTab(ctx: TopoContext) {
     clear(changesBox);
     if (!recent.length) return;
     append(changesBox, h("h4", {}, "Recent changes"),
-      h("div", { class: "topo-list small" }, ...recent.map((c) => h("div", {}, h("span", { class: "muted" }, c.time.toLocaleTimeString() + " "), c.text))));
+      h("div", { class: "topo-list small" }, ...recent.map((c) => h("div", { title: c.full }, h("span", { class: "muted" }, c.time.toLocaleTimeString() + " "), c.text))));
   }
 
   return {

@@ -193,6 +193,12 @@ type Resource struct {
 	Refs        []Ref             `json:"refs,omitempty"`
 	RefBy       []string          `json:"refBy,omitempty"`     // IDs of objects that refer to this one
 	FromFiles   bool              `json:"fromFiles,omitempty"` // applied with kubectl apply (see k8s.Object.KubectlApplied)
+	// Owner: the object that created this one (its controlling owner
+	// reference, a Device owner left out: Device says that), with Target set
+	// when it is in the graph. Objects with generated names (underlay-<hash>)
+	// are told apart by it.
+	Owner  *Ref `json:"owner,omitempty"`
+	owners []k8s.Owner
 }
 
 // ResourceID is the ID of a non-Device object.
@@ -251,6 +257,7 @@ func (b *builder) build(objs []k8s.Object, kinds []k8s.GroupKind) {
 	}
 	sort.Slice(b.g.Resources, func(i, j int) bool { return b.g.Resources[i].ID < b.g.Resources[j].ID })
 	b.resolveRefs()
+	b.resolveOwners()
 	b.place()
 	b.ports()
 	b.linksFromObjects()
@@ -298,7 +305,7 @@ func (b *builder) addDevice(o *k8s.Object) {
 func newResource(o *k8s.Object) *Resource {
 	r := &Resource{ID: ResourceID(o.Kind, o.Namespace, o.Name), Group: o.Group, Kind: o.Kind, Namespace: o.Namespace, Name: o.Name,
 		Category: Category(o.Group, o.Kind), Labels: o.Labels, Annotations: o.Annotations, Spec: o.Spec, Status: o.Status, Conditions: conditions(o.Status), Paused: paused(o),
-		FromFiles: o.KubectlApplied}
+		FromFiles: o.KubectlApplied, owners: o.Owners}
 	r.Ready = condStatus(r.Conditions, "Ready")
 	for _, c := range r.Conditions {
 		if c.Type == "Ready" && c.Status != "True" {
@@ -335,6 +342,29 @@ func (b *builder) resolveRefs() {
 				ref.Kind, ref.Target, ref.Resolved = hit.Kind, hit.ID, true
 				hit.RefBy = append(hit.RefBy, r.ID)
 			}
+		}
+	}
+}
+
+// resolveOwners sets each object's Owner: its controlling owner, else its
+// first owner, that isn't a Device.
+func (b *builder) resolveOwners() {
+	for _, r := range b.g.Resources {
+		var pick *k8s.Owner
+		for i, o := range r.owners {
+			if o.Kind == "Device" {
+				continue
+			}
+			if pick == nil || o.Controller && !pick.Controller {
+				pick = &r.owners[i]
+			}
+		}
+		if pick == nil {
+			continue
+		}
+		r.Owner = &Ref{Field: "metadata.ownerReferences", Kind: pick.Kind, Name: pick.Name}
+		if hit := b.res[ResourceID(pick.Kind, r.Namespace, pick.Name)]; hit != nil {
+			r.Owner.Target, r.Owner.Resolved = hit.ID, true
 		}
 	}
 }
