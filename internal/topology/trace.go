@@ -204,7 +204,7 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 		t.Kind = "fabric"
 		paths := stretch(src, dst, "encap", "decap")
 		if len(paths) == 0 {
-			return t.block(fmt.Sprintf("no underlay path from %s to %s: no chain of OSPF or IS-IS adjacencies that are up", nodeShort(src.Device), nodeShort(dst.Device)))
+			return t.block(fmt.Sprintf("no underlay path from %s to %s: no chain of OSPF or IS-IS adjacencies that are up%s", nodeShort(src.Device), nodeShort(dst.Device), g.underlayWhy(src.Device, dst.Device)))
 		}
 		for _, p := range paths {
 			first, last := p[0], p[len(p)-1]
@@ -244,8 +244,8 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 		legB = stretch(bgwB, dst, "encap", "decap")
 	}
 	noLeg := func(a, b *SegmentMember, gw string) *Trace {
-		return t.block(fmt.Sprintf("no underlay path from %s to %s (%s): no chain of OSPF or IS-IS adjacencies that are up",
-			nodeShort(a.Device), nodeShort(b.Device), gw))
+		return t.block(fmt.Sprintf("no underlay path from %s to %s (%s): no chain of OSPF or IS-IS adjacencies that are up%s",
+			nodeShort(a.Device), nodeShort(b.Device), gw, g.underlayWhy(a.Device, b.Device)))
 	}
 	switch {
 	case len(legA) == 0:
@@ -304,6 +304,27 @@ func (g *Graph) traceFrame(vni int64, from, to TraceEnd) *Trace {
 	t.noteInferred(inferred)
 	t.Notes = append(t.Notes, "between sites the frame is wrapped three times: in site A to its border gateway, between the gateways over the DCI, and in site B from its gateway")
 	return t
+}
+
+// underlayWhy names an adjacency of either device that the underlay can't
+// use, and why, so a blocked trace points at the cause.
+func (g *Graph) underlayWhy(devs ...string) string {
+	for _, dev := range devs {
+		for _, s := range g.Sessions {
+			if s.Proto != "ospf" && s.Proto != "isis" || s.State == SessionUp || s.State == SessionInferred {
+				continue
+			}
+			if s.A.Node != dev && s.B.Node != dev {
+				continue
+			}
+			why := fmt.Sprintf(". %s %s %s — %s %s is %s", protoName(s.Proto), nodeShort(s.A.Node), s.A.Port, nodeShort(s.B.Node), s.B.Port, s.State)
+			if s.Detail != "" {
+				why += ": " + s.Detail
+			}
+			return why
+		}
+	}
+	return ""
 }
 
 func (t *Trace) noteInferred(inferred bool) {

@@ -595,16 +595,20 @@ func (b *builder) ospfSessions() {
 
 // isisSessions makes IS-IS adjacencies where both ends of a physical link are
 // in IS-IS. The operator reports no IS-IS neighbors, so the state can only be
-// inferred: both IS-IS objects ready, both ports up, the cabling not wrong.
+// inferred: both ports up, the cabling not wrong, and either both IS-IS
+// objects ready or an established BGP session between the two devices'
+// IS-IS loopbacks (which only comes up over a working underlay: an IS-IS
+// object whose latest config fails to apply leaves the earlier one running).
 func (b *builder) isisSessions() {
 	type isisPort struct {
 		res, inst, level, net string
 		ready                 bool
+		why                   string // why it isn't ready
 	}
 	ports := map[string]isisPort{} // Interface ID -> its IS-IS settings
 	for _, r := range b.objs("ISIS") {
 		p := isisPort{res: r.ID, inst: firstNonEmpty(str(r.Spec, "instance"), r.Name), level: str(r.Spec, "type"),
-			net: str(r.Spec, "networkEntityTitle"), ready: r.Ready == "True"}
+			net: str(r.Spec, "networkEntityTitle"), ready: r.Ready == "True", why: notReady(r)}
 		for _, x := range list(r.Spec, "interfaceRefs") {
 			m, _ := x.(map[string]any)
 			ports[ResourceID("Interface", r.Namespace, str(m, "name"))] = p
@@ -630,6 +634,7 @@ func (b *builder) isisSessions() {
 			s.Info = append(s.Info, "NET "+firstNonEmpty(pa.net, "?")+" / "+firstNonEmpty(pb.net, "?"))
 		}
 		var why []string
+		unready := 0
 		if reason := isisLevels(pa.level, pa.net, pb.level, pb.net); reason != "" {
 			s.State, s.Detail = SessionMissing, reason
 		} else {
@@ -639,24 +644,83 @@ func (b *builder) isisSessions() {
 				e    Endpoint
 			}{{l.A.Node, pa, l.A}, {l.B.Node, pb, l.B}} {
 				if !x.p.ready {
-					why = append(why, fmt.Sprintf("IS-IS on %s isn't ready", nodeShort(x.node)))
+					why = append(why, fmt.Sprintf("IS-IS on %s isn't ready%s", nodeShort(x.node), x.p.why))
+					unready++
 				}
 				if at := b.ifaces[x.e.Iface]; at == nil || at.port.Iface.Operational != "True" {
 					why = append(why, fmt.Sprintf("%s %s isn't up", nodeShort(x.node), x.e.Port))
 				}
 			}
+			if len(why) == 2 && unready == 2 && pa.why == pb.why {
+				// the same failure on both ends: say it once
+				why = []string{fmt.Sprintf("IS-IS on %s and %s isn't ready%s", nodeShort(l.A.Node), nodeShort(l.B.Node), pa.why)}
+				unready = 1
+			}
 			if l.State == LinkMismatch {
 				why = append(why, "LLDP sees a different neighbor on the link")
 			}
-			if len(why) == 0 {
+			inISIS := func(id string) bool { _, ok := ports[id]; return ok }
+			switch {
+			case len(why) == 0:
 				s.State = SessionInferred
 				s.Detail = "the operator reports no IS-IS adjacencies: inferred from IS-IS ready on both ends and the link up"
-			} else {
+			case unready == len(why) && b.loopbackBGPUp(l.A.Node, l.B.Node, inISIS):
+				s.State = SessionInferred
+				s.Detail = strings.Join(why, "; ") + "; but BGP between the two devices' IS-IS loopbacks is established, so the underlay between them works (the device keeps its earlier IS-IS config)"
+			default:
 				s.State, s.Detail = SessionUnknown, strings.Join(why, "; ")
 			}
 		}
 		b.sessions[s.ID] = s
 	}
+}
+
+// notReady says briefly why an object isn't ready: its failing condition.
+func notReady(r *Resource) string {
+	if r.Ready == "True" {
+		return ""
+	}
+	for _, c := range r.Conditions {
+		if c.Type != "Ready" && c.Type != "Paused" && c.Status == "False" {
+			msg := c.Message
+			if r := []rune(msg); len(r) > 160 {
+				msg = string(r[:160]) + "…"
+			}
+			return fmt.Sprintf(" (%s %s: %s)", c.Type, c.Reason, msg)
+		}
+	}
+	return ""
+}
+
+// loopbackBGPUp reports whether two Devices have an established BGP session
+// between addresses on interfaces in IS-IS (their loopbacks).
+func (b *builder) loopbackBGPUp(x, y string, inISIS func(ifaceID string) bool) bool {
+	on := func(addr string) bool {
+		ip, err := netip.ParseAddr(addr)
+		if err != nil || b.addrs[ip] == nil || b.addrs[ip].port.Iface == nil {
+			return false
+		}
+		return inISIS(b.addrs[ip].port.Iface.ID)
+	}
+	for _, s := range b.sessions {
+		if s.Proto != "bgp" || !(s.A.Node == x && s.B.Node == y || s.A.Node == y && s.B.Node == x) {
+			continue
+		}
+		established, other := false, false
+		for _, e := range []SessionEnd{s.A, s.B} {
+			switch e.State {
+			case "Established":
+				established = true
+			case "":
+			default:
+				other = true
+			}
+		}
+		if established && !other && on(s.A.Address) && on(s.B.Address) {
+			return true
+		}
+	}
+	return false
 }
 
 // isisLevels says why two IS-IS ends can't form an adjacency, or "".

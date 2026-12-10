@@ -87,7 +87,7 @@ const CAT_LABEL: Record<string, string> = {
 const CAT_ORDER = Object.keys(CAT_LABEL);
 const SESS_TEXT: Record<string, string> = {
   up: "Up: every end that reports the session reports it established (BGP) or full (OSPF).",
-  inferred: "Inferred (IS-IS): the operator reports no IS-IS adjacencies, so this is inferred: IS-IS is ready on both ends and the link is up.",
+  inferred: "Inferred (IS-IS): the operator reports no IS-IS adjacencies, so this is inferred: the link is up and IS-IS is ready on both ends, or BGP between the two devices' IS-IS loopbacks is established (it needs a working underlay).",
   down: "Down: an end reports the session, but not established or full.",
   missing: "Missing: both ends' config intends it (OSPF or IS-IS on both ends of a link), but neither reports it, or the IS-IS levels or areas don't match.",
   partial: "Partial: only one Device configures the session; the other end is a Device without the matching peer.",

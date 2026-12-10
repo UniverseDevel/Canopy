@@ -372,16 +372,25 @@ func TestISISAdjacencies(t *testing.T) {
 	if s := session(t, g, "isis", "lab/spine01", "lab/leaf02"); s.State != SessionMissing || !strings.Contains(s.Detail, "levels don't match") {
 		t.Errorf("level mismatch = %s %q", s.State, s.Detail)
 	}
-	// IS-IS not ready on one end: can't infer
+	// IS-IS config failing to apply on leaf01 and leaf02 (the device keeps
+	// the earlier config): leaf01's loopback BGP session to spine01 is
+	// established, so that adjacency still counts; leaf02's isn't, so its
+	// adjacency is unknown
 	objs := withISIS(fabric(), level2)
 	for i := range objs {
-		if objs[i].Kind == "ISIS" && objs[i].Name == "leaf01-isis" {
-			objs[i].Status["conditions"] = []any{cond("Ready", "False", "Error")}
+		if objs[i].Kind == "ISIS" && (objs[i].Name == "leaf01-isis" || objs[i].Name == "leaf02-isis") {
+			c := cond("Configured", "False", "InvalidArgument")
+			c["message"] = "set rpc failed"
+			objs[i].Status["conditions"] = []any{cond("Ready", "False", "NotReady"), c}
 		}
 	}
 	g = Build(objs, nil)
-	if s := session(t, g, "isis", "lab/spine01", "lab/leaf01"); s.State != SessionUnknown || !strings.Contains(s.Detail, "IS-IS on leaf01 isn't ready") {
-		t.Errorf("not ready = %s %q", s.State, s.Detail)
+	if s := session(t, g, "isis", "lab/spine01", "lab/leaf01"); s.State != SessionInferred ||
+		!strings.Contains(s.Detail, "IS-IS on leaf01 isn't ready (Configured InvalidArgument: set rpc failed)") || !strings.Contains(s.Detail, "BGP between") {
+		t.Errorf("leaf01, BGP up = %s %q", s.State, s.Detail)
+	}
+	if s := session(t, g, "isis", "lab/spine01", "lab/leaf02"); s.State != SessionUnknown || !strings.Contains(s.Detail, "IS-IS on leaf02 isn't ready") {
+		t.Errorf("leaf02, BGP down = %s %q", s.State, s.Detail)
 	}
 }
 

@@ -167,7 +167,8 @@ func TestTraceSaysWhatIsMissing(t *testing.T) {
 	from, to := TraceEnd{Node: "lab/leaf01", Port: "eth1/10"}, TraceEnd{Node: "lab/leaf03", Port: "eth1/10"}
 	// spine01-leaf02 isn't reported up: no way from leaf01 to its gateway
 	g := Build(gateways(withDCI(secondSite(true))), nil)
-	if tr := g.TraceFrame(100010, from, to); !strings.Contains(tr.Blocked, "no underlay path from leaf01 to leaf02 (its border gateway)") {
+	if tr := g.TraceFrame(100010, from, to); !strings.Contains(tr.Blocked, "no underlay path from leaf01 to leaf02 (its border gateway)") ||
+		!strings.Contains(tr.Blocked, "OSPF spine01 eth1/2 — leaf02 eth1/1 is missing") && !strings.Contains(tr.Blocked, "OSPF leaf02 eth1/1 — spine01 eth1/2 is missing") {
 		t.Errorf("leg = %q", tr.Blocked)
 	}
 	// no cabling to the DCI
