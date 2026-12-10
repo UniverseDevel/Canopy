@@ -55,6 +55,40 @@ tool is a deliberate change.
   `mcp-audit.log` in Canopy's config folder. Change the file with `--audit-file`, or
   turn logging off with `--no-audit`.
 
+## The CLI for everything else
+
+The server's instructions send agents here for anything the tools don't do. It's the
+same `canopy` program; the instructions name its path, and inside WSL the
+`wsl.exe -d <distro> -- <path>` form for an agent on Windows.
+
+**How to run it:**
+- Add `--output json --non-interactive`: one JSON envelope (`schemaVersion`, `ok`,
+  `result` or `error`), and no prompts. Exit codes: `0` success, `1` usage,
+  `2` connection or authentication, `3` device error, `4` model error, `5` internal.
+- `canopy help <command>` (or `<command> --help`) lists the flags.
+- Credentials as for the tools: a saved connection (`-c <name>`), `GNMI_USERNAME` /
+  `GNMI_PASSWORD`, or the Device's Secret. Never put a password on the command line.
+- The `operator` commands take `--kubeconfig` and `--context`; the `clusters` tool
+  gives both for each saved cluster.
+
+**Changes** need the user's explicit approval of that specific change, and only on lab
+devices; a cluster marked read-only is never changed.
+
+| Task | Command |
+|---|---|
+| Change device config | `canopy set -c <conn> --update-path … --update-value '<json>'` (also `--replace-path`, `--delete`, `--file`). `--dry-run` validates and previews; nothing is sent without `--yes`. |
+| Pause or resume a resource | `canopy operator pause\|resume KIND NAME -n <ns>` (pausing a Device pauses all its resources) |
+| Put a recording proxy in front of a Device | `canopy proxy …`, then `canopy operator insert-proxy` / `remove-proxy` |
+| Save or list connections | `canopy conn …` |
+| Test fixtures (`.txtar`) | `canopy fixture …` |
+| Download or detect YANG model sets | `canopy models …` |
+| An in-memory gNMI target for tests | `canopy shadow …` |
+| The gNMIc command for a read | `canopy generate gnmic …` |
+| Read-only, also as tools | `get`, `connect` (capabilities), `snapshot`, `operator devices\|resources\|verify\|connect` |
+
+More examples and the TLS and SSH jump host options: the README's
+[Use](../README.md#use) section.
+
 ## Register it
 
 **Claude Code**, for all your projects:

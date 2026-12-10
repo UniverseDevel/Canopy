@@ -110,6 +110,16 @@ func TestCallsAndAudit(t *testing.T) {
 	}
 }
 
+func TestInstructionsPointToTheCLI(t *testing.T) {
+	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
+	got := instructions()
+	for _, want := range []string{cliDoc, "--output json --non-interactive", "wsl.exe -d Ubuntu -- ", "explicit approval"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("instructions lack %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestCapped(t *testing.T) {
 	s := &Server{opts: Options{MaxBytes: 10}}
 	if got := s.capped("short"); got != "short" {

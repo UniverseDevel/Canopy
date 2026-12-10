@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -59,15 +60,38 @@ func New(svc *app.Service, o Options) *Server {
 	}
 	s := &Server{svc: svc, opts: o, sessions: map[string]string{}}
 	s.srv = sdk.NewServer(&sdk.Implementation{Name: "canopy", Title: "Canopy", Version: buildinfo.Get().Version},
-		&sdk.ServerOptions{Instructions: instructions})
+		&sdk.ServerOptions{Instructions: instructions()})
 	s.clusterTools()
 	s.deviceTools()
 	s.snapshotTools()
 	return s
 }
 
-const instructions = `Canopy: read-only access to network-operator clusters (Devices, their resources, the derived topology, path traces) and to network devices over gNMI (capabilities, Get, YANG schema), plus saved snapshots.
-Start with clusters, then devices or topology_summary. Answers are capped; narrow them with the tools' filters. Nothing here changes a cluster or a device.`
+// cliDoc is the CLI guide for agents: what the canopy command does beyond
+// these tools and how to run it.
+const cliDoc = "https://github.com/UniverseDevel/Canopy/blob/main/docs/MCP.md#the-cli-for-everything-else"
+
+// instructions tell the agent what the server is for and where everything
+// else is: the canopy CLI, named the way the agent can start it.
+func instructions() string {
+	return `Canopy: read-only access to network-operator clusters (Devices, their resources, the derived topology, path traces) and to network devices over gNMI (capabilities, Get, YANG schema), plus saved snapshots.
+Start with clusters, then devices or topology_summary. Answers are capped; narrow them with the tools' filters. Nothing here changes a cluster or a device.
+
+Everything else is the canopy CLI (the same program): gNMI Set, pausing and resuming resources, proxies, saved connections, fixtures, model downloads. Run it as ` + cliCommand() + ` <command> --output json --non-interactive; "help <command>" lists the flags. Change a device or a cluster only with the user's explicit approval of that change, and only on lab devices. Guide: ` + cliDoc
+}
+
+// cliCommand is how to start this binary: its path, and inside WSL the
+// wsl.exe prefix for an agent running on Windows.
+func cliCommand() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "canopy"
+	}
+	if d := os.Getenv("WSL_DISTRO_NAME"); d != "" {
+		return fmt.Sprintf("%s (from Windows: wsl.exe -d %s -- %s)", exe, d, exe)
+	}
+	return exe
+}
 
 // Run serves MCP over stdin and stdout until the client disconnects.
 func (s *Server) Run(ctx context.Context) error {
