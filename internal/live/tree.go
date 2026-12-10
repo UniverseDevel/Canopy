@@ -149,7 +149,13 @@ func Flatten(base string, v any, fn func(path string, leaf any)) {
 			}
 			// The key leaf stays in the output (as gNMIc shows it), so an entry
 			// that only has its key still appears as a leaf.
+			// A Get of one keyed entry (If-list[id=eth1/1]) comes back from
+			// some devices (NX-OS) as a list of that entry: the path already
+			// names it, so don't add the key again.
 			sel, _ := listSelector(m, i)
+			if len(x) == 1 && strings.HasSuffix(base, sel) {
+				sel = ""
+			}
 			Flatten(base+sel, m, fn)
 		}
 	default:

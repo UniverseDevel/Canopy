@@ -52,6 +52,20 @@ func TestFlattenGuessesKeys(t *testing.T) {
 	}
 }
 
+func TestFlattenKeyedPathNotDoubled(t *testing.T) {
+	var got []string
+	v := []any{map[string]any{"id": "eth1/1", "adminSt": "enabled"}}
+	Flatten("/if-items/If-list[id=eth1/1]", v, func(p string, _ any) { got = append(got, p) })
+	if len(got) != 2 || got[0] != "/if-items/If-list[id=eth1/1]/adminSt" || got[1] != "/if-items/If-list[id=eth1/1]/id" {
+		t.Errorf("got %v", got)
+	}
+	got = nil
+	Flatten("/if-items/If-list", v, func(p string, _ any) { got = append(got, p) })
+	if len(got) != 2 || got[0] != "/if-items/If-list[id=eth1/1]/adminSt" {
+		t.Errorf("unkeyed base: got %v", got)
+	}
+}
+
 func TestDecimal(t *testing.T) {
 	cases := map[[2]int64]string{{12345, 2}: "123.45", {-5, 3}: "-0.005", {7, 0}: "7"}
 	for in, want := range cases {
