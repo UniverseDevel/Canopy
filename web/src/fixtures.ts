@@ -6,6 +6,7 @@ import { append, clear, copyText, field, h, toast } from "./dom";
 import { errText } from "./config";
 import { help, withHelp } from "./help";
 import { stringify } from "./json";
+import { opGroup } from "./operator";
 
 // FixtureDevice is the cluster Device selected in the sidebar: what can be
 // filled in from it.
@@ -164,7 +165,7 @@ export function fixturesTab(ctx: FixtureContext) {
 
   // ----- build -----
   const title = h("input", { placeholder: "e.g. Banner PreLogin" });
-  const cr = h("textarea", { rows: 9, class: "mono", spellcheck: false, placeholder: "apiVersion: networking.metal.ironcore.dev/v1alpha1\nkind: Banner\nmetadata:\n  name: banner\nspec:\n  deviceRef:\n    name: device\n  ..." });
+  const cr = h("textarea", { rows: 9, class: "mono", spellcheck: false, placeholder: "apiVersion: wireapi.dev/v1alpha1\nkind: Banner\nmetadata:\n  name: banner\nspec:\n  deviceRef:\n    name: device\n  ..." });
   const snapSel = () => h("select", {}, h("option", { value: "" }, "—"));
   const pre = snapSel(), exp = snapSel(), del = snapSel();
   const out = h("textarea", { rows: 14, class: "mono", spellcheck: false, placeholder: "The fixture appears here; you can edit it before saving or running." });
@@ -263,7 +264,7 @@ export function fixturesTab(ctx: FixtureContext) {
   // useResource fills the build form from a cluster resource.
   const useResource = async (r: K8sResource) => {
     const obj = {
-      apiVersion: `networking.metal.ironcore.dev/${r.version || "v1alpha1"}`, kind: r.kind,
+      apiVersion: `${r.group || opGroup}/${r.version || "v1alpha1"}`, kind: r.kind,
       metadata: { name: r.name, namespace: "default" }, spec: { ...(r.spec ?? {}), deviceRef: { name: "device" } },
     };
     try { cr.value = (await api.format("yaml", obj)).text; } catch { cr.value = stringify(obj); }

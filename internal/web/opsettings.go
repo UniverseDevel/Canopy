@@ -33,6 +33,9 @@ type opSettings struct {
 	// ReadOnly: Canopy changes nothing on this cluster or its devices (a
 	// shared or production cluster); the server refuses every write.
 	ReadOnly bool `json:"readOnly,omitempty"`
+	// Group: network-operator's API group on this cluster; empty: detected
+	// (wireapi.dev, or networking.metal.ironcore.dev before the move).
+	Group string `json:"group,omitempty"`
 }
 
 // opProfile is one cluster.
@@ -111,7 +114,7 @@ func normalize(c opConfig) opConfig {
 }
 
 func emptySettings(o opSettings) bool {
-	return o.Kubeconfig == "" && o.Context == "" && len(o.Jumps) == 0 && len(o.IdentityFiles) == 0 && !o.Direct && !o.ReadOnly
+	return o.Kubeconfig == "" && o.Context == "" && len(o.Jumps) == 0 && len(o.IdentityFiles) == 0 && !o.Direct && !o.ReadOnly && o.Group == ""
 }
 
 func (c opConfig) profile(name string) int {

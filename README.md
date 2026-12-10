@@ -87,7 +87,9 @@ In the UI:
   clusters can be set up, each by name with its own kubeconfig, context and jump hosts,
   and switched in the side panel; they're kept in Canopy's config folder
   (`operator.json`), and the browser remembers each cluster's view (selected Device,
-  Topology namespace, labels, layer) separately. A cluster can be marked **read-only**:
+  Topology namespace, labels, layer) separately. Canopy detects network-operator's API group per cluster
+  (`wireapi.dev`, or `networking.metal.ironcore.dev` before the move); set **API group**
+  in the cluster's settings or pass `--api-group` to override it. A cluster can be marked **read-only**:
   the server then refuses every change to it and its devices. **+ Add clusters from a
   kubeconfig…** adds many at once: filter the contexts, let Canopy find the ones that
   serve network-operator's Devices (one read-only discovery request each), tick them. Kubeconfigs that sign in

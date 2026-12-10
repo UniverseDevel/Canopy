@@ -33,6 +33,9 @@ func (s *Server) opts(o app.OperatorOptions) app.OperatorOptions {
 	if o.Context == "" {
 		o.Context = st.Context
 	}
+	if o.Group == "" {
+		o.Group = st.Group
+	}
 	if len(o.Jumps) == 0 {
 		o.Jumps = st.Jumps
 	}
@@ -47,6 +50,9 @@ func (s *Server) opts(o app.OperatorOptions) app.OperatorOptions {
 	}
 	if o.Context == "" {
 		o.Context = d.Context
+	}
+	if o.Group == "" {
+		o.Group = d.Group
 	}
 	if len(o.Jumps) == 0 && !direct {
 		o.Jumps = d.Jumps
@@ -94,7 +100,8 @@ func (s *Server) opDevices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err, 0)
 		return
 	}
-	writeJSON(w, map[string]any{"context": cl.Context, "devices": ds})
+	group, _ := cl.Group()
+	writeJSON(w, map[string]any{"context": cl.Context, "group": group, "devices": ds})
 }
 
 func (s *Server) opConnect(w http.ResponseWriter, r *http.Request) {
@@ -197,12 +204,13 @@ func (s *Server) opPause(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	perr := cl.SetPaused(r.Context(), req.Kind, req.Namespace, req.Name, req.Paused)
+	group, _ := cl.Group()
 	act := "resume"
 	if req.Paused {
 		act = "pause"
 	}
 	s.audit.add(AuditEntry{Action: act, Summary: req.Kind + " " + req.Namespace + "/" + req.Name, OK: perr == nil, Error: errString(perr), Ms: time.Since(start).Milliseconds(),
-		Command: map[string]string{"bash": kubectlPause(req.Kind, req.Namespace, req.Name, req.Paused), "powershell": kubectlPause(req.Kind, req.Namespace, req.Name, req.Paused)}})
+		Command: map[string]string{"bash": kubectlPause(group, req.Kind, req.Namespace, req.Name, req.Paused), "powershell": kubectlPause(group, req.Kind, req.Namespace, req.Name, req.Paused)}})
 	if perr != nil {
 		writeErr(w, perr, 0)
 		return
@@ -261,12 +269,13 @@ func errString(err error) string {
 	return apperr.As(err).Error()
 }
 
-// kubectlPause is the kubectl command equivalent to pausing or resuming.
-func kubectlPause(kind, ns, name string, paused bool) string {
+// kubectlPause is the kubectl command equivalent to pausing or resuming;
+// group is the operator's base group (the annotation's prefix).
+func kubectlPause(group, kind, ns, name string, paused bool) string {
 	if paused {
-		return "kubectl annotate " + strings.ToLower(kind) + " " + name + " -n " + ns + " "+k8s.PausedAnnotation+"=true --overwrite"
+		return "kubectl annotate " + strings.ToLower(kind) + " " + name + " -n " + ns + " " + k8s.PausedKey(group) + "=true --overwrite"
 	}
-	return "kubectl annotate " + strings.ToLower(kind) + " " + name + " -n " + ns + " "+k8s.PausedAnnotation+"-"
+	return "kubectl annotate " + strings.ToLower(kind) + " " + name + " -n " + ns + " " + k8s.PausedKey(group) + "-"
 }
 
 // opSamples lists network-operator's sample resources for a Device.

@@ -84,7 +84,7 @@ func TestTraceAcrossDomains(t *testing.T) {
 func withDCI(objs []k8s.Object) []k8s.Object {
 	dci := func(name, dev, peerPort, a string) k8s.Object {
 		o := addr(iface(name, dev, "eth1/3", ""), a)
-		o.Annotations = map[string]string{NeighborRawAnnotation: "dci01::" + peerPort}
+		o.Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "dci01::" + peerPort}
 		return o
 	}
 	objs = append(objs, dci("leaf02-eth1-3", "leaf02", "e1-1", "10.255.255.1/30"), dci("leaf03-eth1-3", "leaf03", "e1-2", "10.255.255.5/30"),
@@ -183,7 +183,7 @@ func TestTraceStartsAndEndsAtHosts(t *testing.T) {
 	objs := fabric()
 	for i := range objs {
 		if objs[i].Name == "leaf01-eth1-10" {
-			objs[i].Annotations = map[string]string{NeighborRawAnnotation: "host01::eth1"}
+			objs[i].Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "host01::eth1"}
 		}
 	}
 	g := Build(objs, nil)

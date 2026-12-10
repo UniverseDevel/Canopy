@@ -16,10 +16,11 @@ import (
 	"github.com/UniverseDevel/Canopy/internal/k8s"
 )
 
-// Labels and annotations the operator defines for physical links.
+// Labels and annotations the operator defines for physical links, without
+// the group prefix (wireapi.dev/interface-neighbor).
 const (
-	NeighborLabel         = k8s.Group + "/interface-neighbor"     // the Interface at the other end
-	NeighborRawAnnotation = k8s.Group + "/interface-neighbor-raw" // "(chassisID|sysName)::portID" for unmanaged peers
+	NeighborLabel         = "interface-neighbor"     // the Interface at the other end
+	NeighborRawAnnotation = "interface-neighbor-raw" // "(chassisID|sysName)::portID" for unmanaged peers
 )
 
 // Graph is the whole topology.
@@ -241,13 +242,13 @@ func (b *builder) build(objs []k8s.Object, kinds []k8s.GroupKind) {
 	for i := range objs {
 		o := &objs[i]
 		counts[o.Group+"/"+o.Kind]++
-		if o.Kind == "Device" && o.Group == k8s.Group {
+		if o.Kind == "Device" && k8s.IsBaseGroup(o.Group) {
 			b.addDevice(o)
 		}
 	}
 	for i := range objs {
 		o := &objs[i]
-		if o.Kind == "Device" && o.Group == k8s.Group {
+		if o.Kind == "Device" && k8s.IsBaseGroup(o.Group) {
 			continue
 		}
 		r := newResource(o)
@@ -421,7 +422,7 @@ func (b *builder) place() {
 func (b *builder) ports() {
 	b.ifaces = map[string]*ifaceAt{}
 	for _, r := range b.g.Resources {
-		if r.Kind != "Interface" || r.Group != k8s.Group {
+		if r.Kind != "Interface" || !k8s.IsBaseGroup(r.Group) {
 			continue
 		}
 		d := b.devices[r.Device]
@@ -507,7 +508,7 @@ func (b *builder) linksFromObjects() {
 		local := Endpoint{Node: at.dev.ID, Port: at.port.Name, Iface: id}
 		ns := at.obj.Namespace
 		// intended: the Interface at the other end
-		if peer := at.obj.Labels[NeighborLabel]; peer != "" {
+		if peer := k8s.Label(at.obj.Labels, NeighborLabel); peer != "" {
 			pid := ResourceID("Interface", ns, peer)
 			if p := b.ifaces[pid]; p != nil {
 				l := b.link(local, Endpoint{Node: p.dev.ID, Port: p.port.Name, Iface: pid})
@@ -560,7 +561,8 @@ func (b *builder) linksFromObjects() {
 	}
 }
 
-func (b *builder) annotation(r *Resource, key string) string { return r.Annotations[key] }
+// annotation reads an operator annotation (name without the group prefix).
+func (b *builder) annotation(r *Resource, name string) string { return k8s.Label(r.Annotations, name) }
 
 // endpointFor resolves an LLDP or annotation peer to a Device port, or an
 // external node.

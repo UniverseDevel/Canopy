@@ -7,14 +7,14 @@ import (
 	"github.com/UniverseDevel/Canopy/internal/k8s"
 )
 
-const nxGroup = "nx.cisco." + k8s.Group
+const nxGroup = "nx.cisco." + k8s.DefaultGroup
 
 func device(name, host string, ports ...string) k8s.Object {
 	var ps []any
 	for _, p := range ports {
 		ps = append(ps, map[string]any{"name": p, "type": "10g", "supportedSpeedsGbps": []any{int64(1), int64(10)}})
 	}
-	return k8s.Object{Group: k8s.Group, Kind: "Device", Namespace: "lab", Name: name,
+	return k8s.Object{Group: k8s.DefaultGroup, Kind: "Device", Namespace: "lab", Name: name,
 		Labels: map[string]string{"site": "s1"},
 		Spec:   map[string]any{"provider": "nx.cisco.networking.metal.ironcore.dev", "endpoint": map[string]any{"address": "192.0.2.1:9339"}},
 		Status: map[string]any{"hostname": host, "ports": ps, "conditions": []any{cond("Ready", "True", "Ready")}}}
@@ -27,12 +27,12 @@ func cond(t, s, reason string) map[string]any {
 // iface is a configured, operational physical Interface; peer is its
 // interface-neighbor label, nbrs its LLDP neighbors as {system, port, validation}.
 func iface(name, dev, port, peer string, nbrs ...[3]string) k8s.Object {
-	o := k8s.Object{Group: k8s.Group, Kind: "Interface", Namespace: "lab", Name: name, Labels: map[string]string{},
+	o := k8s.Object{Group: k8s.DefaultGroup, Kind: "Interface", Namespace: "lab", Name: name, Labels: map[string]string{},
 		Spec: map[string]any{"deviceRef": map[string]any{"name": dev}, "name": port, "type": "Physical", "adminState": "Up",
 			"mtu": int64(9216), "ipv4": map[string]any{"addresses": []any{"10.0.0.0/31"}}},
 		Status: map[string]any{"conditions": []any{cond("Ready", "True", "Ready"), cond("Configured", "True", "Configured"), cond("Operational", "True", "Operational")}}}
 	if peer != "" {
-		o.Labels[NeighborLabel] = peer
+		o.Labels[k8s.DefaultGroup+"/"+NeighborLabel] = peer
 	}
 	var ns []any
 	for _, n := range nbrs {
@@ -107,7 +107,7 @@ func TestVerifiedLinkFromBothEnds(t *testing.T) {
 func TestExternalPeerFromAnnotationAndLLDP(t *testing.T) {
 	// the BGW's DCI port: the peer is an unmanaged router
 	dci := iface("leaf02-eth1-3", "leaf02", "eth1/3", "", [3]string{"dci-rtr01", "ethernet-1/1", "Verified"})
-	dci.Annotations = map[string]string{NeighborRawAnnotation: "dci-rtr01::ethernet-1/1"}
+	dci.Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "dci-rtr01::ethernet-1/1"}
 	g := Build([]k8s.Object{device("leaf02", "leaf02", "eth1/3"), dci}, nil)
 	if len(g.Externals) != 1 || g.Externals[0].Name != "dci-rtr01" {
 		t.Fatalf("externals: %+v", g.Externals)
@@ -144,7 +144,7 @@ func TestOperatorPortMismatchOnTheSamePortIsNaming(t *testing.T) {
 	// the annotation says eth1/53, LLDP says Ethernet1/53: the operator
 	// compares the names as written and reports PortMismatch
 	up := iface("agg-eth1-8", "agg", "eth1/8", "", [3]string{"access01", "Ethernet1/53", "PortMismatch"})
-	up.Annotations = map[string]string{NeighborRawAnnotation: "access01::eth1/53"}
+	up.Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "access01::eth1/53"}
 	g := Build([]k8s.Object{device("agg", "agg", "eth1/8"), up}, nil)
 	l := linkOf(t, g, "lab/agg", "eth1/8", "ext:access01", "eth1/53")
 	if l.State != LinkNaming || !strings.Contains(l.Detail, "eth1/53 = Ethernet1/53") {
@@ -178,7 +178,7 @@ func TestLinkStates(t *testing.T) {
 		// the same with a ready LLDP object on one end: LLDP runs, so silence means missing
 		device("c1", "c1", "eth1/1"), device("c2", "c2", "eth1/1"),
 		iface("c1-1", "c1", "eth1/1", "c2-1"), iface("c2-1", "c2", "eth1/1", "c1-1"),
-		{Group: k8s.Group, Kind: "LLDP", Namespace: "lab", Name: "c1-lldp", Spec: map[string]any{"deviceRef": map[string]any{"name": "c1"}},
+		{Group: k8s.DefaultGroup, Kind: "LLDP", Namespace: "lab", Name: "c1-lldp", Spec: map[string]any{"deviceRef": map[string]any{"name": "c1"}},
 			Status: map[string]any{"conditions": []any{cond("Ready", "True", "Ready")}}},
 	}
 	g := Build(objs, nil)
@@ -199,18 +199,18 @@ func TestLinkStates(t *testing.T) {
 }
 
 func TestPlacementAndReferences(t *testing.T) {
-	lldp := k8s.Object{Group: k8s.Group, Kind: "LLDP", Namespace: "lab", Name: "a-lldp",
+	lldp := k8s.Object{Group: k8s.DefaultGroup, Kind: "LLDP", Namespace: "lab", Name: "a-lldp",
 		Spec: map[string]any{"deviceRef": map[string]any{"name": "a"}, "interfaceRefs": []any{map[string]any{"name": "a-1"}}}}
-	peer := k8s.Object{Group: k8s.Group, Kind: "BGPPeer", Namespace: "lab", Name: "a-peer",
+	peer := k8s.Object{Group: k8s.DefaultGroup, Kind: "BGPPeer", Namespace: "lab", Name: "a-peer",
 		Spec: map[string]any{"deviceRef": map[string]any{"name": "a"},
 			"providerConfigRef": map[string]any{"apiVersion": nxGroup + "/v1alpha1", "kind": "BGPPeerConfig", "name": "peer-cfg"},
 			"localAddress":      map[string]any{"interfaceRef": map[string]any{"name": "a-1"}}}}
 	cfg := k8s.Object{Group: nxGroup, Kind: "BGPPeerConfig", Namespace: "lab", Name: "peer-cfg", Spec: map[string]any{}}
-	pool := k8s.Object{Group: "pool." + k8s.Group, Kind: "IPAddressPool", Namespace: "lab", Name: "p", Spec: map[string]any{}}
+	pool := k8s.Object{Group: "pool." + k8s.DefaultGroup, Kind: "IPAddressPool", Namespace: "lab", Name: "p", Spec: map[string]any{}}
 	lo := iface("a-lo0", "a", "lo0", "")
 	lo.Spec["type"] = "Loopback"
 	g := Build([]k8s.Object{device("a", "a", "eth1/1"), iface("a-1", "a", "eth1/1", ""), lo, lldp, peer, cfg, pool}, []k8s.GroupKind{
-		{Group: k8s.Group, Kind: "LLDP"}, {Group: nxGroup, Kind: "BGPPeerConfig"}, {Group: k8s.Group, Kind: "OSPF"}})
+		{Group: k8s.DefaultGroup, Kind: "LLDP"}, {Group: nxGroup, Kind: "BGPPeerConfig"}, {Group: k8s.DefaultGroup, Kind: "OSPF"}})
 	byID := map[string]*Resource{}
 	for _, r := range g.Resources {
 		byID[r.ID] = r
@@ -270,13 +270,13 @@ func TestRefsSkipDeviceAndSecrets(t *testing.T) {
 // placed deliberately. A new kind fails here until it's classified in kinds.go.
 func TestEveryKindHasACategory(t *testing.T) {
 	served := map[string][]string{
-		k8s.Group: {"AAA", "AccessControlList", "BGP", "BGPPeer", "Banner", "Certificate", "CommunitySet", "ConfigBackup",
+		k8s.DefaultGroup: {"AAA", "AccessControlList", "BGP", "BGPPeer", "Banner", "Certificate", "CommunitySet", "ConfigBackup",
 			"ConsoleConnection", "DHCPRelay", "DNS", "EVPNInstance", "EthernetSegment", "ISIS", "Interface", "LLDP", "MacSec",
 			"ManagementAccess", "NTP", "NetworkVirtualizationEdge", "OSPF", "PIM", "PrefixSet", "Probe", "RoutingPolicy", "SNMP",
 			"StaticRoute", "Syslog", "User", "VLAN", "VRF"},
-		"evpn." + k8s.Group:    {"Fabric"},
-		"overlay." + k8s.Group: {"Network", "NetworkAttachment"},
-		"pool." + k8s.Group:    {"Claim", "IPAddress", "IPAddressPool", "IPPrefix", "IPPrefixPool", "Index", "IndexPool"},
+		"evpn." + k8s.DefaultGroup:    {"Fabric"},
+		"overlay." + k8s.DefaultGroup: {"Network", "NetworkAttachment"},
+		"pool." + k8s.DefaultGroup:    {"Claim", "IPAddress", "IPAddressPool", "IPPrefix", "IPPrefixPool", "Index", "IndexPool"},
 		nxGroup: {"AAAConfig", "BGPConfig", "BGPPeerConfig", "BorderGateway", "EVPNInstanceConfig", "EthernetSegmentConfig",
 			"InterfaceConfig", "LLDPConfig", "ManagementAccessConfig", "NetworkVirtualizationEdgeConfig", "PIMConfig", "System", "VPCDomain"},
 	}
@@ -291,11 +291,11 @@ func TestEveryKindHasACategory(t *testing.T) {
 
 func TestSilentNeighborIsUnknown(t *testing.T) {
 	host := iface("leaf01-eth1-10", "leaf01", "eth1/10", "")
-	host.Annotations = map[string]string{NeighborRawAnnotation: "host01::eth1"}
+	host.Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "host01::eth1"}
 	dci := iface("leaf01-eth1-3", "leaf01", "eth1/3", "")
-	dci.Annotations = map[string]string{NeighborRawAnnotation: "dci01::e1-1"}
+	dci.Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "dci01::e1-1"}
 	dci2 := iface("leaf02-eth1-3", "leaf02", "eth1/3", "", [3]string{"dci01", "e1-2", "Verified"})
-	dci2.Annotations = map[string]string{NeighborRawAnnotation: "dci01::e1-2"}
+	dci2.Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "dci01::e1-2"}
 	g := Build([]k8s.Object{
 		device("leaf01", "leaf01", "eth1/3", "eth1/10"), device("leaf02", "leaf02", "eth1/3"),
 		// leaf01 runs LLDP: its other port sees a neighbor
@@ -315,13 +315,13 @@ func TestSilentNeighborIsUnknown(t *testing.T) {
 func TestOwner(t *testing.T) {
 	// an EVPNInterconnect makes an OSPF with a generated name, owned by it
 	// (the controller) and by the Device; an orphan points at a missing owner
-	ic := k8s.Object{Group: "nx.overlay." + k8s.Group, Kind: "EVPNInterconnect", Namespace: "lab", Name: "dci-az1"}
-	ospf := k8s.Object{Group: k8s.Group, Kind: "OSPF", Namespace: "lab", Name: "underlay-6a60",
+	ic := k8s.Object{Group: "nx.overlay." + k8s.DefaultGroup, Kind: "EVPNInterconnect", Namespace: "lab", Name: "dci-az1"}
+	ospf := k8s.Object{Group: k8s.DefaultGroup, Kind: "OSPF", Namespace: "lab", Name: "underlay-6a60",
 		Spec:   map[string]any{"deviceRef": map[string]any{"name": "leaf01"}},
 		Owners: []k8s.Owner{{Kind: "Device", Name: "leaf01"}, {Kind: "EVPNInterconnect", Name: "dci-az1", Controller: true}}}
-	orphan := k8s.Object{Group: k8s.Group, Kind: "OSPF", Namespace: "lab", Name: "underlay-9f00",
+	orphan := k8s.Object{Group: k8s.DefaultGroup, Kind: "OSPF", Namespace: "lab", Name: "underlay-9f00",
 		Owners: []k8s.Owner{{Kind: "EVPNInterconnect", Name: "gone"}}}
-	plain := k8s.Object{Group: k8s.Group, Kind: "OSPF", Namespace: "lab", Name: "mine",
+	plain := k8s.Object{Group: k8s.DefaultGroup, Kind: "OSPF", Namespace: "lab", Name: "mine",
 		Owners: []k8s.Owner{{Kind: "Device", Name: "leaf01"}}}
 	g := Build([]k8s.Object{device("leaf01", "leaf01"), ic, ospf, orphan, plain}, nil)
 	by := map[string]*Resource{}

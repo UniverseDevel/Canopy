@@ -14,7 +14,7 @@ import (
 )
 
 // GroupKind is one kind served by an operator API group: the core group
-// (networking.metal.ironcore.dev) or one of its sub-groups (nx.cisco..., evpn...,
+// (wireapi.dev, or networking.metal.ironcore.dev before) or one of its sub-groups (nx.cisco..., evpn...,
 // overlay..., pool...).
 type GroupKind struct {
 	Group    string `json:"group"`
@@ -50,8 +50,8 @@ type Owner struct {
 	Controller bool   `json:"controller,omitempty"`
 }
 
-// operatorGroup reports whether a group belongs to network-operator.
-func operatorGroup(g string) bool { return g == Group || strings.HasSuffix(g, "."+Group) }
+// inGroup reports whether g is the base group or one of its sub-groups.
+func inGroup(g, base string) bool { return g == base || strings.HasSuffix(g, "."+base) }
 
 // AllKinds discovers the kinds of every operator API group, Device included
 // (cached like Kinds).
@@ -61,13 +61,19 @@ func (c *Client) AllKinds() ([]GroupKind, error) {
 	if c.allKinds != nil && time.Since(c.allKindsAt) < discoveryTTL {
 		return c.allKinds, nil
 	}
-	groups, err := c.disc.ServerGroups()
+	base, err := c.Group()
+	if err != nil {
+		return nil, err
+	}
+	sg, err := c.disc.ServerGroups()
 	if err != nil {
 		return nil, k8sErr(err)
 	}
 	var out []GroupKind
-	for _, g := range groups.Groups {
-		if !operatorGroup(g.Name) {
+	for _, g := range sg.Groups {
+		// only the cluster's group: one being migrated serves the old and
+		// the new, with the same objects in both
+		if !inGroup(g.Name, base) {
 			continue
 		}
 		gv := g.Name + "/" + g.PreferredVersion.Version
@@ -86,7 +92,7 @@ func (c *Client) AllKinds() ([]GroupKind, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "the cluster doesn't serve %s (is network-operator installed?)", Group)
+		return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "the cluster doesn't serve %s (is network-operator installed?)", base)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Group+out[i].Kind < out[j].Group+out[j].Kind })
 	c.allKinds, c.allKindsAt = out, time.Now()

@@ -39,6 +39,7 @@ The MCP client starts it, for example in Claude Code:
 	}
 	cmd.Flags().StringVar(&op.Kubeconfig, "kubeconfig", "", "kubeconfig when a saved cluster doesn't name one (default $KUBECONFIG or ~/.kube/config)")
 	cmd.Flags().StringVar(&op.Context, "kube-context", "", "kube context when a saved cluster doesn't name one (default: current)")
+	cmd.Flags().StringVar(&op.Group, "api-group", "", "network-operator API group when a saved cluster doesn't name one (default: detected, wireapi.dev or networking.metal.ironcore.dev)")
 	cmd.Flags().StringSliceVar(&op.Jumps, "operator-jump", nil, "SSH jump host(s) to reach devices managed by the operator")
 	cmd.Flags().StringSliceVar(&op.IdentityFiles, "operator-identity", nil, "SSH key file(s) for --operator-jump")
 	cmd.Flags().StringVar(&op.OperatorRepo, "operator-repo", "", "network-operator checkout for the verify tool's fixtures (default $CANOPY_OPERATOR_REPO or ../network-operator)")

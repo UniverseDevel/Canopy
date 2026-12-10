@@ -11,7 +11,7 @@ import { append, clear, h, isoTime, modal, toast, type Child } from "./dom";
 import { errText } from "./config";
 import { help } from "./help";
 import { stringify } from "./json";
-import { platformOf, shortProvider, VENDOR_LABEL, type Platform } from "./operator";
+import { opGroup, platformOf, shortProvider, type Platform } from "./operator";
 
 export interface TopoContext {
   options(): OpOptions;
@@ -140,7 +140,7 @@ export function topologyTab(ctx: TopoContext) {
 
   // ----- toolbar -----
   const groupKey = h("input", { class: "topo-key", placeholder: "label key", list: "topo-label-keys", value: store.get("groupKey", "") });
-  const ROLE_KEY = "networking.metal.ironcore.dev/role";
+  const ROLE_KEY = `${opGroup}/role`;
   const roleKey = h("input", { class: "topo-key", placeholder: "label key", list: "topo-label-keys", value: store.get("roleKey", ROLE_KEY) });
   const bgwKey = h("input", { class: "topo-key", placeholder: "label key", list: "topo-label-keys", value: store.get("bgwKey", "") });
   const keyList = h("datalist", { id: "topo-label-keys" });
@@ -1760,7 +1760,7 @@ export function topologyTab(ctx: TopoContext) {
         h("button", { class: "small", title: "Edit the Device's spec as YAML, dry run, then apply", onclick: () => editSpec(devRef(d), undefined, d.id) }, "Edit spec…"),
         h("button", { class: "small", title: d.paused ? "Let the operator reconcile the Device again" : "Stop the operator from reconciling the Device and everything on it", onclick: () => pause(devRef(d), !d.paused) }, d.paused ? "Resume…" : "Pause…")),
       kv([["Namespace", d.namespace], ["Hostname", d.hostname ?? ""],
-        ["Vendor", pl.vendor ? h("span", { title: pl.guessed ? `From the ${VENDOR_LABEL} label: the device reported nothing yet` : "The manufacturer the device reports" }, pl.vendor + (pl.guessed ? " (label)" : "")) : ""],
+        ["Vendor", pl.vendor ? h("span", { title: pl.guessed ? `From the ${opGroup}/vendor label: the device reported nothing yet` : "The manufacturer the device reports" }, pl.vendor + (pl.guessed ? " (label)" : "")) : ""],
         ["Platform", h("span", { class: `plat-pill plat-${pl.key}` + (pl.guessed ? " guessed" : ""), title: platTitle(pl) }, pl.label)],
         ["Model", d.model ?? ""], ["Firmware", d.firmware ?? ""],
         ["Serial", d.serial ?? ""],
@@ -2340,7 +2340,7 @@ export function topologyTab(ctx: TopoContext) {
   // dry-run first (validation and the operator's webhooks, nothing stored), and
   // shows what it changes before it is applied -----
   const refOf = (r: TopoResource): ObjRef => ({ group: r.group, kind: r.kind, namespace: r.namespace, name: r.name });
-  const devRef = (d: TopoDevice): ObjRef => ({ group: "networking.metal.ironcore.dev", kind: "Device", namespace: d.namespace, name: d.name });
+  const devRef = (d: TopoDevice): ObjRef => ({ group: opGroup, kind: "Device", namespace: d.namespace, name: d.name });
   const refText = (x: ObjRef) => `${x.kind} ${x.name}`;
 
   function changesTable(res: EditResult) {
@@ -2628,7 +2628,7 @@ export function topologyTab(ctx: TopoContext) {
       empty.textContent = "Loading…";
       graph = null; context = ""; sel = { t: "cluster" }; fingerprints = null; revision = ""; revNs = "";
       changed = new Map(); recent.length = 0; trace = null; pick = null; showPick(); fitted = false; openCrowds = new Set();
-      groupKey.value = store.get("groupKey", ""); roleKey.value = store.get("roleKey", ROLE_KEY); bgwKey.value = store.get("bgwKey", "");
+      groupKey.value = store.get("groupKey", ""); roleKey.value = store.get("roleKey", `${opGroup}/role`); bgwKey.value = store.get("bgwKey", "");
       layerSel.value = storedLayer();
       dirSel.value = store.get("dir", "lr");
       namespaces.clear();

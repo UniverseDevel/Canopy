@@ -21,6 +21,7 @@ func addOpFlags(cmd *cobra.Command, f *opFlags, withReach bool) {
 	fl := cmd.Flags()
 	fl.StringVar(&f.o.Kubeconfig, "kubeconfig", "", "kubeconfig file (default $KUBECONFIG or ~/.kube/config)")
 	fl.StringVar(&f.o.Context, "context", "", "kube context (default: current)")
+	fl.StringVar(&f.o.Group, "api-group", "", "network-operator API group (default: detected, wireapi.dev or networking.metal.ironcore.dev)")
 	fl.StringVarP(&f.ns, "namespace", "n", "default", "namespace")
 	if withReach {
 		fl.StringSliceVarP(&f.o.Jumps, "jump", "J", nil, "SSH jump host(s) to reach the device addresses (often only routable from the cluster network)")

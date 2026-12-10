@@ -54,8 +54,8 @@ func Category(group, kind string) string {
 	if c, ok := categories[kind]; ok {
 		return c
 	}
-	// vendor groups (nx.cisco.networking...) hold settings objects named *Config
-	if group != k8s.Group && strings.HasSuffix(kind, "Config") {
+	// vendor groups (nx.cisco.wireapi.dev) hold settings objects named *Config
+	if !k8s.IsBaseGroup(group) && strings.HasSuffix(kind, "Config") {
 		return CatProvider
 	}
 	return CatOther
@@ -218,5 +218,5 @@ func condStatus(cs []Condition, t string) string {
 
 func paused(o *k8s.Object) bool {
 	p, _ := get(o.Spec, "paused").(bool)
-	return p || o.Annotations[k8s.PausedAnnotation] != ""
+	return p || k8s.Paused(o.Annotations)
 }

@@ -1,7 +1,7 @@
 import { api, ApiError, catalogApi, GetResult, MatchReport, modelsApi, ModelSource, opApi, OpOptions, OpProfile, reportApi, NodeDetail, Preset, SchemaSummary, Session, SNode, Target, TypeInfo } from "./api";
 import { openConfigDialog } from "./config";
 import { snapshotsTab } from "./snapshots";
-import { operatorTab, shortProvider } from "./operator";
+import { operatorTab, setOpGroup, shortProvider } from "./operator";
 import { auditConsole } from "./console";
 import { help, openHelpIndex, setHelpNav, withHelp } from "./help";
 import { openCatalog } from "./catalog";
@@ -731,7 +731,9 @@ async function loadCluster(): Promise<string> {
     if (seq !== clusterSeq) return ""; // a newer load is under way
     clusterLoaded = true;
     clusterContext = r.context;
+    setOpGroup(r.group);
     clusterInfo.textContent = `${r.context} · ${r.devices.length} Device${r.devices.length === 1 ? "" : "s"}${opProfiles.find((p) => p.name === profile)?.readOnly ? " · read-only" : ""}`;
+    clusterInfo.title = r.group ? `network-operator API group: ${r.group}` : "";
     // every cluster's Devices are replaced by this one's
     const old = new Map(devices.filter((d) => d.k8s).map((d) => [d.key, d]));
     for (const k of old.keys()) devices.splice(devices.findIndex((d) => d.key === k), 1);
@@ -811,6 +813,7 @@ async function clusterSettings(adding = false) {
   const id = h("input", { value: (st.identityFiles ?? [])[0] ?? "", placeholder: (d.identityFiles ?? [])[0] || "key file (optional)" });
   const direct = h("input", { type: "checkbox", checked: !!st.direct });
   const readOnly = h("input", { type: "checkbox", checked: !!(st as OpProfile).readOnly });
+  const group = h("input", { value: (st as OpProfile).group ?? "", placeholder: d.group || "detected: wireapi.dev, or networking.metal.ironcore.dev" });
   const syncDirect = () => {
     j.disabled = id.disabled = direct.checked;
     j.placeholder = direct.checked ? "none: devices are reached directly" : (d.jumps ?? []).join(", ") || "user@jump:22 (optional)";
@@ -825,6 +828,7 @@ async function clusterSettings(adding = false) {
     identityFiles: direct.checked || !id.value.trim() ? [] : [id.value.trim()],
     direct: direct.checked || undefined,
     readOnly: readOnly.checked || undefined,
+    group: group.value.trim() || undefined,
   });
   // the name must be usable and not another cluster's
   const badName = (v: string) => {
@@ -842,7 +846,7 @@ async function clusterSettings(adding = false) {
       ...(editing ? [{ label: "Remove this cluster", value: "delete", danger: true }] : [])];
   const r = await modal(adding ? "Add a cluster" : `Cluster settings${editing ? ": " + editing.name : ""}`, h("div", { class: "form" },
     h("p", { class: "muted small" }, "Canopy reads network-operator's Devices from this cluster and connects to them as the operator does (address, credentials and CA from the Device's Secrets). Device addresses are often only reachable from the cluster network; give a jump host for that. Empty fields use the defaults Canopy was started with. Each cluster is kept by name in Canopy's config folder (operator.json); switch between them in the side panel."),
-    h("div", { class: "form-grid" }, field("Name", name), field("Kubeconfig", kc), field("Context", h("div", {}, cx, cxList, cxNote)), field(withHelp("SSH jump hosts to devices", "jump"), j), field("SSH key file", id)),
+    h("div", { class: "form-grid" }, field("Name", name), field("Kubeconfig", kc), field("Context", h("div", {}, cx, cxList, cxNote)), field(withHelp("SSH jump hosts to devices", "jump"), j), field("SSH key file", id), field("API group", group)),
     h("label", { class: "check" }, direct, " Connect to devices directly, without a jump host",
       d.jumps?.length ? h("span", { class: "muted small" }, ` (instead of ${d.jumps.join(", ")}, which Canopy was started with)`) : null),
     h("label", { class: "check" }, readOnly, " Read-only: Canopy changes nothing on this cluster or its devices",

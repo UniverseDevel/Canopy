@@ -150,7 +150,11 @@ func (s *Server) opObjPause(w http.ResponseWriter, r *http.Request) {
 	if req.Paused {
 		act = "pause"
 	}
-	cmd := kubectlPause(kubeKind(req.Ref), req.Ref.Namespace, req.Ref.Name, req.Paused)
+	group, _ := cl.Group()
+	if b := k8s.BaseGroup(req.Ref.Group); b != "" {
+		group = b
+	}
+	cmd := kubectlPause(group, kubeKind(req.Ref), req.Ref.Namespace, req.Ref.Name, req.Paused)
 	s.audit.add(AuditEntry{Action: act, Summary: req.Ref.String(), OK: err == nil, Error: errString(err), Ms: time.Since(start).Milliseconds(),
 		Command: map[string]string{"bash": cmd, "powershell": cmd}})
 	if err != nil {

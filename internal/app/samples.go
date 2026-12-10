@@ -42,9 +42,7 @@ type Sample struct {
 	NotServed bool `json:"notServed,omitempty"`
 }
 
-const deviceNameLabel = "networking.metal.ironcore.dev/device-name"
-
-// vendorDir maps a provider (srlinux.nokia.networking.metal.ironcore.dev) to
+// vendorDir maps a provider (srlinux.nokia.wireapi.dev) to
 // its samples folder (nokia/srlinux).
 func vendorDir(provider string) string {
 	p := strings.Split(provider, ".")
@@ -144,6 +142,10 @@ func (s *Service) Samples(ctx context.Context, o OperatorOptions, ns, device, pr
 	if err != nil {
 		return nil, "", err
 	}
+	group, err := cl.Group()
+	if err != nil {
+		return nil, "", err
+	}
 	var out []Sample
 	for _, f := range files {
 		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
@@ -211,7 +213,8 @@ func (s *Service) Samples(ctx context.Context, o OperatorOptions, ns, device, pr
 	}
 	states := make([]state, len(kinds))
 	k8s.Parallel(len(kinds), 12, func(i int) {
-		gvk := schema.FromAPIVersionAndKind(kinds[i].apiVersion, kinds[i].kind)
+		av, _ := regroupAPIVersion(kinds[i].apiVersion, group)
+		gvk := schema.FromAPIVersionAndKind(av, kinds[i].kind)
 		items, served, err := cl.ListKind(ctx, gvk, ns)
 		st := state{served: served || err != nil, refs: map[string]string{}}
 		for _, u := range items {
@@ -238,8 +241,11 @@ func (s *Service) Samples(ctx context.Context, o OperatorOptions, ns, device, pr
 }
 
 // retarget points sample objects at a Device: its namespace, spec.deviceRef
-// and the device-name label.
-func retarget(docs []map[string]any, ns, device string) ([]*unstructured.Unstructured, error) {
+// and the device-name label. group is the cluster's operator group: samples
+// from a checkout on the other side of the API group move
+// (networking.metal.ironcore.dev → wireapi.dev) are moved to it, with their
+// labels and annotations; "" keeps them as they are.
+func retarget(docs []map[string]any, ns, device, group string) ([]*unstructured.Unstructured, error) {
 	var out []*unstructured.Unstructured
 	for _, d := range docs {
 		u, err := toUnstructured(d)
@@ -250,14 +256,19 @@ func retarget(docs []map[string]any, ns, device string) ([]*unstructured.Unstruc
 			return nil, apperr.New(apperr.ClassUsage, apperr.CodeUsage, "every object needs a kind and metadata.name")
 		}
 		u.SetNamespace(ns)
+		if group != "" {
+			regroup(u, group)
+		}
 		if u.GetKind() != "Secret" {
 			if _, ok, _ := unstructured.NestedMap(u.Object, "spec", "deviceRef"); ok {
 				unstructured.SetNestedField(u.Object, device, "spec", "deviceRef", "name")
 			}
 			if l := u.GetLabels(); l != nil {
-				if _, ok := l[deviceNameLabel]; ok {
-					l[deviceNameLabel] = device
-					u.SetLabels(l)
+				for _, b := range k8s.KnownGroups() {
+					if _, ok := l[b+"/device-name"]; ok {
+						l[b+"/device-name"] = device
+						u.SetLabels(l)
+					}
 				}
 			}
 		}
@@ -274,12 +285,61 @@ func retarget(docs []map[string]any, ns, device string) ([]*unstructured.Unstruc
 //
 // It returns what was applied and the applied objects as YAML (for the
 // equivalent kubectl command).
+// regroup moves an object of another operator group to the cluster's: its
+// apiVersion (nx.cisco.<old> → nx.cisco.<new>) and the operator's label and
+// annotation keys.
+func regroup(u *unstructured.Unstructured, group string) {
+	av, old := regroupAPIVersion(u.GetAPIVersion(), group)
+	if old == "" {
+		return
+	}
+	u.SetAPIVersion(av)
+	move := func(m map[string]string) map[string]string {
+		for k, v := range m {
+			if strings.HasPrefix(k, old+"/") {
+				delete(m, k)
+				m[group+strings.TrimPrefix(k, old)] = v
+			}
+		}
+		return m
+	}
+	if l := u.GetLabels(); l != nil {
+		u.SetLabels(move(l))
+	}
+	if a := u.GetAnnotations(); a != nil {
+		u.SetAnnotations(move(a))
+	}
+}
+
+// regroupAPIVersion moves an apiVersion of another operator group to group;
+// old is the group it had ("" when it was already right or isn't the operator's).
+func regroupAPIVersion(apiVersion, group string) (av, old string) {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return apiVersion, ""
+	}
+	old = k8s.BaseGroup(gv.Group)
+	if old == "" || old == group || group == "" {
+		return apiVersion, ""
+	}
+	gv.Group = strings.TrimSuffix(gv.Group, old) + group
+	return gv.String(), old
+}
+
 func (s *Service) ApplySamples(ctx context.Context, o OperatorOptions, ns, device, text string) ([]string, string, error) {
 	docs, err := decodeDocs([]byte(text))
 	if err != nil {
 		return nil, "", err
 	}
-	objs, err := retarget(docs, ns, device)
+	cl, err := s.Operator(o)
+	if err != nil {
+		return nil, "", err
+	}
+	group, err := cl.Group()
+	if err != nil {
+		return nil, "", err
+	}
+	objs, err := retarget(docs, ns, device, group)
 	if err != nil {
 		return nil, "", err
 	}
@@ -290,10 +350,6 @@ func (s *Service) ApplySamples(ctx context.Context, o OperatorOptions, ns, devic
 		enc.Encode(u.Object)
 	}
 	enc.Close()
-	cl, err := s.Operator(o)
-	if err != nil {
-		return nil, buf.String(), err
-	}
 	var done []string
 	for _, u := range objs {
 		if err := cl.ApplyObject(ctx, u); err != nil {
@@ -312,11 +368,15 @@ func (s *Service) DeleteSamples(ctx context.Context, o OperatorOptions, ns, text
 	if err != nil {
 		return nil, err
 	}
-	objs, err := retarget(docs, ns, "")
+	cl, err := s.Operator(o)
 	if err != nil {
 		return nil, err
 	}
-	cl, err := s.Operator(o)
+	group, err := cl.Group()
+	if err != nil {
+		return nil, err
+	}
+	objs, err := retarget(docs, ns, "", group)
 	if err != nil {
 		return nil, err
 	}

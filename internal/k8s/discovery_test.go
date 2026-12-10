@@ -15,7 +15,7 @@ import (
 
 func obj(kind, ns, name, device string) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": Group + "/v1alpha1", "kind": kind,
+		"apiVersion": DefaultGroup + "/v1alpha1", "kind": kind,
 		"metadata": map[string]any{"name": name, "namespace": ns},
 		"spec":     map[string]any{"deviceRef": map[string]any{"name": device}},
 	}}
@@ -24,7 +24,7 @@ func obj(kind, ns, name, device string) *unstructured.Unstructured {
 
 func fakeClient(t *testing.T) (*Client, *fakedisc.FakeDiscovery) {
 	t.Helper()
-	gv := Group + "/v1alpha1"
+	gv := DefaultGroup + "/v1alpha1"
 	disc := &fakedisc.FakeDiscovery{Fake: &clienttesting.Fake{}}
 	disc.Resources = []*metav1.APIResourceList{{
 		GroupVersion: gv,
@@ -37,9 +37,9 @@ func fakeClient(t *testing.T) (*Client, *fakedisc.FakeDiscovery) {
 	}}
 	// ServerGroups in the fake is built from Resources
 	lists := map[schema.GroupVersionResource]string{
-		{Group: Group, Version: "v1alpha1", Resource: "banners"}:    "BannerList",
-		{Group: Group, Version: "v1alpha1", Resource: "interfaces"}: "InterfaceList",
-		{Group: Group, Version: "v1alpha1", Resource: "devices"}:    "DeviceList",
+		{Group: DefaultGroup, Version: "v1alpha1", Resource: "banners"}:    "BannerList",
+		{Group: DefaultGroup, Version: "v1alpha1", Resource: "interfaces"}: "InterfaceList",
+		{Group: DefaultGroup, Version: "v1alpha1", Resource: "devices"}:    "DeviceList",
 	}
 	dyn := fakedyn.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lists,
 		obj("Banner", "lab", "banner", "leaf1"), obj("Banner", "lab", "other", "leaf2"), obj("Interface", "lab", "lo0", "leaf1"))
@@ -58,7 +58,7 @@ func TestLookupCachesNotServed(t *testing.T) {
 	if n := len(disc.Actions()); n != 1 {
 		t.Errorf("a kind that isn't served should be looked up once, not %d times", n)
 	}
-	banner := schema.GroupVersionKind{Group: Group, Version: "v1alpha1", Kind: "Banner"}
+	banner := schema.GroupVersionKind{Group: DefaultGroup, Version: "v1alpha1", Kind: "Banner"}
 	items, served, err := c.ListKind(context.Background(), banner, "lab")
 	if err != nil || !served || len(items) != 2 {
 		t.Fatalf("ListKind = %d items, %v, %v", len(items), served, err)

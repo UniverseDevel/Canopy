@@ -29,7 +29,7 @@ func TestWatchFollowsChanges(t *testing.T) {
 	// a new object shows up without listing again, and the revision moves
 	u := obj("Interface", "lab", "lo1", "leaf1")
 	u.SetAnnotations(map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}", "x": "y"})
-	gvr := schema.GroupVersionResource{Group: Group, Version: "v1alpha1", Resource: "interfaces"}
+	gvr := schema.GroupVersionResource{Group: DefaultGroup, Version: "v1alpha1", Resource: "interfaces"}
 	if _, err := c.dyn.Resource(gvr).Namespace("lab").Create(ctx, u, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}

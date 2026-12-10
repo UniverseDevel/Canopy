@@ -6,7 +6,7 @@ func TestVendorDir(t *testing.T) {
 	for p, want := range map[string]string{
 		"srlinux.nokia.networking.metal.ironcore.dev": "nokia/srlinux",
 		"nx.cisco.networking.metal.ironcore.dev":      "cisco/nx",
-		"x": "",
+		"x":                                           "",
 	} {
 		if got := vendorDir(p); got != want {
 			t.Errorf("vendorDir(%q) = %q, want %q", p, got, want)
@@ -41,7 +41,7 @@ spec:
 	if !refersTo(docs[1]["spec"], "user-password") || refersTo(docs[1]["spec"], "other") {
 		t.Error("refersTo")
 	}
-	objs, err := retarget([]map[string]any{docs[1], docs[0]}, "lab", "srl1")
+	objs, err := retarget([]map[string]any{docs[1], docs[0]}, "lab", "srl1", "wireapi.dev")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ spec:
 		t.Error("Secrets should come first")
 	}
 	u := objs[1]
-	if u.GetNamespace() != "lab" || u.GetLabels()[deviceNameLabel] != "srl1" {
+	if u.GetNamespace() != "lab" || u.GetLabels()["wireapi.dev/device-name"] != "srl1" || u.GetAPIVersion() != "wireapi.dev/v1alpha1" {
 		t.Errorf("namespace/label: %s %v", u.GetNamespace(), u.GetLabels())
 	}
 	if ref, _ := u.Object["spec"].(map[string]any)["deviceRef"].(map[string]any)["name"].(string); ref != "srl1" {

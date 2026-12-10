@@ -23,7 +23,7 @@ import (
 
 // FixtureRunOptions configure running a fixture against the live operator.
 type FixtureRunOptions struct {
-	Provider string `json:"provider"` // e.g. srlinux.nokia.networking.metal.ironcore.dev
+	Provider string `json:"provider"` // e.g. srlinux.nokia.wireapi.dev
 	File     string `json:"file"`     // fixture file name in the provider folder
 	Text     string `json:"text"`     // or the fixture text itself
 	// DeviceAddress is the shadow target's address as the operator reaches it
@@ -295,8 +295,13 @@ func (s *Service) RunFixture(ctx context.Context, o OperatorOptions, ro FixtureR
 		}
 		devSpec["endpoint"].(map[string]any)["secretRef"] = map[string]any{"name": "fixture-basic-auth"}
 	}
+	group, err := cl.Group()
+	if err != nil {
+		run.step(false, "device", "%v", apperr.As(err).Error())
+		return run, nil
+	}
 	dev := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": k8s.Group + "/v1alpha1", "kind": "Device",
+		"apiVersion": group + "/v1alpha1", "kind": "Device",
 		"metadata": map[string]any{"generateName": "test-device-", "namespace": ns},
 		"spec":     devSpec,
 	}}
@@ -332,6 +337,7 @@ func (s *Service) RunFixture(ctx context.Context, o OperatorOptions, ro FixtureR
 		}
 		u.SetNamespace(ns)
 		u.SetResourceVersion("")
+		regroup(u, group) // a fixture from a checkout on the other side of the API group move
 		if _, ok, _ := unstructured.NestedMap(u.Object, "spec", "deviceRef"); ok || u.GroupVersionKind().Group != "" {
 			unstructured.SetNestedField(u.Object, dev.GetName(), "spec", "deviceRef", "name")
 		}
@@ -513,4 +519,3 @@ func sleep(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 }
-

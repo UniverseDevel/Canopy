@@ -29,17 +29,6 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
-// Group is network-operator's API group.
-const Group = "networking.metal.ironcore.dev"
-
-// Annotations used by the operator.
-const (
-	PausedAnnotation      = Group + "/paused"
-	MaintenanceAnnotation = Group + "/maintenance"
-)
-
-var deviceGVR = schema.GroupVersionResource{Group: Group, Version: "v1alpha1", Resource: "devices"}
-
 // Client talks to one cluster.
 type Client struct {
 	Context string
@@ -55,12 +44,19 @@ type Client struct {
 	allKinds   []GroupKind
 	allKindsAt time.Time
 	watches    watches // per namespace (WatchObjects)
+	// the operator's base group (Group): configured, or detected once
+	groupMu    sync.Mutex
+	group      string
+	fixedGroup bool // configured, never re-detected
 }
 
 // Options select the kubeconfig and context.
 type Options struct {
 	Kubeconfig string `json:"kubeconfig,omitempty"` // default $KUBECONFIG or ~/.kube/config
 	Context    string `json:"context,omitempty"`    // default current context
+	// Group is network-operator's base API group; empty: detected (wireapi.dev,
+	// or networking.metal.ironcore.dev on clusters not migrated yet).
+	Group string `json:"group,omitempty"`
 }
 
 // Contexts lists the contexts in the kubeconfig and the current one.
@@ -151,7 +147,8 @@ func newClient(o Options, timeout time.Duration) (*Client, error) {
 	// operator's ~40 kinds to seconds; the API server has its own limits.
 	rc.QPS, rc.Burst = 50, 100
 	raw, _ := cc.RawConfig()
-	c := &Client{Context: raw.CurrentContext}
+	c := &Client{Context: raw.CurrentContext, group: o.Group, fixedGroup: o.Group != ""}
+	AddGroup(o.Group)
 	if o.Context != "" {
 		c.Context = o.Context
 	}
@@ -252,14 +249,25 @@ func ToDevice(u *unstructured.Unstructured) Device {
 	d.Model, _, _ = unstructured.NestedString(u.Object, "status", "model")
 	d.Firmware, _, _ = unstructured.NestedString(u.Object, "status", "firmwareVersion")
 	sp, _, _ := unstructured.NestedBool(u.Object, "spec", "paused")
-	d.Paused = sp || u.GetAnnotations()[PausedAnnotation] != ""
+	d.Paused = sp || Paused(u.GetAnnotations())
 	d.Ready = condStatus(d.Conditions, "Ready")
 	return d
 }
 
 // Devices lists Device CRs (all namespaces when ns is empty).
 func (c *Client) Devices(ctx context.Context, ns string) ([]Device, error) {
-	l, err := c.dyn.Resource(deviceGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+	gvr, err := c.deviceGVR()
+	if err != nil {
+		return nil, err
+	}
+	l, err := c.dyn.Resource(gvr).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if apierrors.IsNotFound(err) && c.redetect() {
+		// the cluster was migrated to another group since it was detected
+		if gvr, err = c.deviceGVR(); err != nil {
+			return nil, err
+		}
+		l, err = c.dyn.Resource(gvr).Namespace(ns).List(ctx, metav1.ListOptions{})
+	}
 	if apierrors.IsNotFound(err) {
 		return nil, noDevicesErr(c.Context, err)
 	}
@@ -282,36 +290,20 @@ func HasDevices(o Options) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	rs, err := c.disc.ServerResourcesForGroupVersion(deviceGVR.GroupVersion().String())
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
+	served, err := c.servedGroups()
 	if err != nil {
-		return false, k8sErr(err)
+		return false, err
 	}
-	for _, r := range rs.APIResources {
-		if r.Name == deviceGVR.Resource {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// noDevicesErr: the cluster doesn't serve network-operator's Devices (a
-// listing of an existing resource is never "not found", even in a namespace
-// that doesn't exist).
-func noDevicesErr(context string, err error) error {
-	if context == "" {
-		context = "(current)"
-	}
-	return apperr.Wrap(apperr.ClassUsage, apperr.CodeNotFound,
-		fmt.Errorf("context %s has no network-operator Devices: the cluster doesn't serve %s (%w)", context, deviceGVR.Resource+"."+Group, err)).
-		WithHint("choose the context of the cluster where network-operator's resources are, in ⚙ (with Gardener, the shoot cluster, not the seed that runs the controller)")
+	return len(served) > 0, nil
 }
 
 // Device returns one Device.
 func (c *Client) Device(ctx context.Context, ns, name string) (*unstructured.Unstructured, error) {
-	u, err := c.dyn.Resource(deviceGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	gvr, err := c.deviceGVR()
+	if err != nil {
+		return nil, err
+	}
+	u, err := c.dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return nil, k8sErr(err)
 	}
@@ -368,6 +360,7 @@ func (c *Client) DeviceCredentials(ctx context.Context, ns, name string) (*Crede
 
 // Resource is a network-operator resource attached to a Device.
 type Resource struct {
+	Group      string         `json:"group"`
 	Kind       string         `json:"kind"`
 	Resource   string         `json:"resource"` // plural, e.g. banners
 	Version    string         `json:"version"`
@@ -383,6 +376,7 @@ type Resource struct {
 
 // ResourceKind is one kind served by the operator's API group.
 type ResourceKind struct {
+	Group    string `json:"group"`
 	Kind     string `json:"kind"`
 	Resource string `json:"resource"`
 	Version  string `json:"version"`
@@ -395,20 +389,24 @@ func (c *Client) Kinds() ([]ResourceKind, error) {
 	if c.kinds != nil && time.Since(c.kindsAt) < discoveryTTL {
 		return c.kinds, nil
 	}
-	groups, err := c.disc.ServerGroups()
+	group, err := c.Group()
+	if err != nil {
+		return nil, err
+	}
+	sg, err := c.disc.ServerGroups()
 	if err != nil {
 		return nil, k8sErr(err)
 	}
 	var version string
-	for _, g := range groups.Groups {
-		if g.Name == Group {
+	for _, g := range sg.Groups {
+		if g.Name == group {
 			version = g.PreferredVersion.Version
 		}
 	}
 	if version == "" {
-		return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "the cluster doesn't serve %s (is network-operator installed?)", Group)
+		return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "the cluster doesn't serve %s (is network-operator installed?)", group)
 	}
-	rl, err := c.disc.ServerResourcesForGroupVersion(Group + "/" + version)
+	rl, err := c.disc.ServerResourcesForGroupVersion(group + "/" + version)
 	if err != nil {
 		return nil, k8sErr(err)
 	}
@@ -417,7 +415,7 @@ func (c *Client) Kinds() ([]ResourceKind, error) {
 		if strings.Contains(r.Name, "/") || r.Kind == "Device" {
 			continue // subresources
 		}
-		out = append(out, ResourceKind{Kind: r.Kind, Resource: r.Name, Version: version})
+		out = append(out, ResourceKind{Group: group, Kind: r.Kind, Resource: r.Name, Version: version})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Kind < out[j].Kind })
 	c.kinds, c.kindsAt = out, time.Now()
@@ -435,7 +433,7 @@ func (c *Client) Resources(ctx context.Context, ns, device string) ([]Resource, 
 	errs := make([]error, len(kinds))
 	parallel(len(kinds), 12, func(i int) {
 		k := kinds[i]
-		l, err := c.dyn.Resource(schema.GroupVersionResource{Group: Group, Version: k.Version, Resource: k.Resource}).Namespace(ns).List(ctx, metav1.ListOptions{})
+		l, err := c.dyn.Resource(schema.GroupVersionResource{Group: k.Group, Version: k.Version, Resource: k.Resource}).Namespace(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			errs[i] = err
 			return
@@ -469,13 +467,13 @@ func (c *Client) Resources(ctx context.Context, ns, device string) ([]Resource, 
 }
 
 func toResource(u *unstructured.Unstructured, k ResourceKind) Resource {
-	r := Resource{Kind: k.Kind, Resource: k.Resource, Version: k.Version, Namespace: u.GetNamespace(), Name: u.GetName(),
+	r := Resource{Group: k.Group, Kind: k.Kind, Resource: k.Resource, Version: k.Version, Namespace: u.GetNamespace(), Name: u.GetName(),
 		Conditions: conditions(u), Generation: u.GetGeneration()}
 	r.Spec, _, _ = unstructured.NestedMap(u.Object, "spec")
 	r.Observed, _, _ = unstructured.NestedInt64(u.Object, "status", "observedGeneration")
 	r.Ready = condStatus(r.Conditions, "Ready")
 	sp, _, _ := unstructured.NestedBool(u.Object, "spec", "paused")
-	r.Paused = sp || u.GetAnnotations()[PausedAnnotation] != ""
+	r.Paused = sp || Paused(u.GetAnnotations())
 	return r
 }
 
@@ -485,7 +483,7 @@ func (c *Client) GetResource(ctx context.Context, kind, ns, name string) (*Resou
 	if err != nil {
 		return nil, err
 	}
-	u, err := c.dyn.Resource(schema.GroupVersionResource{Group: Group, Version: k.Version, Resource: k.Resource}).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	u, err := c.dyn.Resource(schema.GroupVersionResource{Group: k.Group, Version: k.Version, Resource: k.Resource}).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return nil, k8sErr(err)
 	}
@@ -495,7 +493,11 @@ func (c *Client) GetResource(ctx context.Context, kind, ns, name string) (*Resou
 
 func (c *Client) kind(kind string) (*ResourceKind, error) {
 	if strings.EqualFold(kind, "device") || strings.EqualFold(kind, "devices") {
-		return &ResourceKind{Kind: "Device", Resource: "devices", Version: "v1alpha1"}, nil
+		g, err := c.Group()
+		if err != nil {
+			return nil, err
+		}
+		return &ResourceKind{Group: g, Kind: "Device", Resource: "devices", Version: "v1alpha1"}, nil
 	}
 	kinds, err := c.Kinds()
 	if err != nil {
@@ -506,7 +508,7 @@ func (c *Client) kind(kind string) (*ResourceKind, error) {
 			return &k, nil
 		}
 	}
-	return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "unknown kind %q in %s", kind, Group)
+	return nil, apperr.New(apperr.ClassUsage, apperr.CodeNotFound, "unknown kind %q in %s", kind, c.group)
 }
 
 // SetPaused adds or removes the paused annotation on a resource (any kind,
@@ -520,8 +522,8 @@ func (c *Client) SetPaused(ctx context.Context, kind, ns, name string, paused bo
 	if paused {
 		val = `"true"`
 	}
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, PausedAnnotation, val)
-	_, err = c.dyn.Resource(schema.GroupVersionResource{Group: Group, Version: k.Version, Resource: k.Resource}).Namespace(ns).
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, PausedKey(k.Group), val)
+	_, err = c.dyn.Resource(schema.GroupVersionResource{Group: k.Group, Version: k.Version, Resource: k.Resource}).Namespace(ns).
 		Patch(ctx, name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	return k8sErr(err)
 }
@@ -578,7 +580,11 @@ func (c *Client) InsertProxy(ctx context.Context, ns, name, address string, drop
 		"spec":     map[string]any{"endpoint": endpoint},
 	}
 	b, _ := json.Marshal(patch)
-	_, err = c.dyn.Resource(deviceGVR).Namespace(ns).Patch(ctx, name, types.MergePatchType, b, metav1.PatchOptions{})
+	gvr, err := c.deviceGVR()
+	if err != nil {
+		return "", err
+	}
+	_, err = c.dyn.Resource(gvr).Namespace(ns).Patch(ctx, name, types.MergePatchType, b, metav1.PatchOptions{})
 	return string(orig), k8sErr(err)
 }
 
@@ -602,6 +608,10 @@ func (c *Client) RemoveProxy(ctx context.Context, ns, name string) (string, erro
 	ann := u.GetAnnotations()
 	delete(ann, OriginalEndpointAnnotation)
 	u.SetAnnotations(ann)
-	_, err = c.dyn.Resource(deviceGVR).Namespace(ns).Update(ctx, u, metav1.UpdateOptions{})
+	gvr, err := c.deviceGVR()
+	if err != nil {
+		return "", err
+	}
+	_, err = c.dyn.Resource(gvr).Namespace(ns).Update(ctx, u, metav1.UpdateOptions{})
 	return orig, k8sErr(err)
 }

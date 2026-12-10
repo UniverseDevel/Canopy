@@ -143,7 +143,14 @@ func (c *Client) SetPausedRef(ctx context.Context, ref ObjectRef, paused bool) e
 	if paused {
 		val = `"true"`
 	}
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, PausedAnnotation, val)
+	base := BaseGroup(ref.Group)
+	if base == "" {
+		var err error
+		if base, err = c.Group(); err != nil {
+			return err
+		}
+	}
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, PausedKey(base), val)
 	_, err = ri.Patch(ctx, ref.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	return editErr(ref, err)
 }

@@ -11,6 +11,7 @@ type ClusterInfo struct {
 	Context    string `json:"context,omitempty"`
 	Kubeconfig string `json:"kubeconfig,omitempty"`
 	ReadOnly   bool   `json:"readOnly,omitempty"`
+	Group      string `json:"group,omitempty"` // configured API group; empty: detected
 	Active     bool   `json:"active,omitempty"`
 }
 
@@ -19,7 +20,7 @@ func Clusters() []ClusterInfo {
 	c := readOpConfig()
 	out := make([]ClusterInfo, 0, len(c.Profiles))
 	for _, p := range c.Profiles {
-		out = append(out, ClusterInfo{Name: p.Name, Context: p.Context, Kubeconfig: p.Kubeconfig, ReadOnly: p.ReadOnly, Active: p.Name == c.Active})
+		out = append(out, ClusterInfo{Name: p.Name, Context: p.Context, Kubeconfig: p.Kubeconfig, ReadOnly: p.ReadOnly, Group: p.Group, Active: p.Name == c.Active})
 	}
 	return out
 }

@@ -204,13 +204,13 @@ export const snapApi = {
 // RepoInfo: the chosen network-operator checkout, recent ones, and the one in use.
 export interface RepoInfo { current?: string; recent: string[]; inUse?: string; error?: string }
 
-export interface OpOptions { kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; operatorRepo?: string; timeoutSec?: number; direct?: boolean; profile?: string }
+export interface OpOptions { kubeconfig?: string; context?: string; group?: string; jumps?: string[]; identityFiles?: string[]; operatorRepo?: string; timeoutSec?: number; direct?: boolean; profile?: string }
 // A cluster: a named set of cluster settings (operator.json); one is active.
-export interface OpProfile { name: string; kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; direct?: boolean; readOnly?: boolean }
+export interface OpProfile { name: string; kubeconfig?: string; context?: string; jumps?: string[]; identityFiles?: string[]; direct?: boolean; readOnly?: boolean; group?: string }
 export interface OpConfig { active?: string; profiles?: OpProfile[] }
 export interface Condition { type: string; status: string; reason?: string; message?: string }
 export interface K8sDevice { namespace: string; name: string; labels?: Record<string, string>; provider: string; address: string; phase?: string; paused: boolean; ready: string; conditions: Condition[]; tls: boolean; hostname?: string; manufacturer?: string; model?: string; firmware?: string }
-export interface K8sResource { kind: string; resource: string; version?: string; namespace: string; name: string; ready: string; paused: boolean; conditions: Condition[]; spec?: Record<string, unknown>; generation: number; observedGeneration: number }
+export interface K8sResource { group?: string; kind: string; resource: string; version?: string; namespace: string; name: string; ready: string; paused: boolean; conditions: Condition[]; spec?: Record<string, unknown>; generation: number; observedGeneration: number }
 export interface Sample { id: string; file: string; vendor: string; kind: string; name: string; apiVersion: string; secrets?: string[]; yaml: string; applied: boolean; otherDevice?: string; notServed?: boolean }
 export interface VerifyLeaf { path: string; expected?: unknown; actual?: unknown; status: string; from?: string; fixturePath?: string; fixtureValue?: unknown }
 export interface Verification {
@@ -309,7 +309,7 @@ export const opApi = {
   info: (q: { kubeconfig?: string; profile?: string } = {}) =>
     call<{ defaults: OpOptions; settings?: OpOptions; contexts?: string[]; current?: string; error?: string; active?: string; profiles?: OpProfile[] }>(
       "GET", "/api/operator/info?" + new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][])),
-  devices: (options: OpOptions, namespace = "") => call<{ context: string; devices: K8sDevice[] }>("POST", "/api/operator/devices", { options, namespace }),
+  devices: (options: OpOptions, namespace = "") => call<{ context: string; group?: string; devices: K8sDevice[] }>("POST", "/api/operator/devices", { options, namespace }),
   connect: (options: OpOptions, namespace: string, name: string, target: Partial<Target>) =>
     call<Session>("POST", "/api/operator/connect", { options, namespace, name, target }),
   resources: (options: OpOptions, namespace: string, device: string) =>

@@ -48,7 +48,7 @@ func (s *Service) Operator(o OperatorOptions) (*k8s.Client, error) {
 	}
 	// the kubeconfig files' times are part of the key: a kubeconfig written
 	// again (a new cluster port, refreshed credentials) gets a new client
-	key := o.Kubeconfig + "\x00" + o.Context + "\x00" + kubeconfigStamp(o.Kubeconfig)
+	key := o.Kubeconfig + "\x00" + o.Context + "\x00" + o.Group + "\x00" + kubeconfigStamp(o.Kubeconfig)
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	if op.cl != nil && op.key == key {

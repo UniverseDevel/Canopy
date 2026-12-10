@@ -29,12 +29,37 @@ export interface OpContext {
   deviceChanged?(): void; // the Device itself changed (paused): reload the cluster list
 }
 
-// shortProvider names a provider by its vendor folder: srlinux.nokia.networking.metal.ironcore.dev → nokia/srlinux;
-// a vendor-neutral one by its name: openconfig.networking.metal.ironcore.dev → openconfig
+// network-operator's API groups: wireapi.dev since the move (network-operator#767),
+// networking.metal.ironcore.dev on clusters not migrated yet, plus any set in a
+// cluster's settings. Labels, annotations and providers carry the group.
+const OP_GROUPS = new Set(["wireapi.dev", "networking.metal.ironcore.dev"]);
+
+// opGroup is the current cluster's group, set when its Devices load.
+export let opGroup = "wireapi.dev";
+export function setOpGroup(g?: string) {
+  if (!g) return;
+  opGroup = g;
+  OP_GROUPS.add(g);
+}
+
+// opLabel reads an operator label (name without the group, e.g. "vendor") under any known group.
+export function opLabel(labels: Record<string, string> | undefined, name: string): string {
+  for (const g of OP_GROUPS) {
+    const v = labels?.[`${g}/${name}`];
+    if (v) return v;
+  }
+  return "";
+}
+
+// shortProvider names a provider by its vendor folder: srlinux.nokia.wireapi.dev → nokia/srlinux;
+// a vendor-neutral one by its name: openconfig.wireapi.dev → openconfig
 export function shortProvider(p: string) {
-  const [a, b] = p.split(".");
-  if (!p.includes(".networking.") && b !== "networking") return p;
-  return b === "networking" ? a : `${b}/${a}`;
+  for (const g of OP_GROUPS) {
+    if (!p.endsWith("." + g)) continue;
+    const [a, b] = p.slice(0, -g.length - 1).split(".");
+    return b ? `${b}/${a}` : a;
+  }
+  return p;
 }
 
 // Platform is what a device is: its vendor and network OS. It comes from what the
@@ -60,11 +85,10 @@ const PLATFORMS: [RegExp, RegExp, string, string][] = [
   [/juniper/i, /./, "JUNOS", "juniper-junos"],
 ];
 
-export const VENDOR_LABEL = "networking.metal.ironcore.dev/vendor";
 
 export function platformOf(d: { manufacturer?: string; model?: string; labels?: Record<string, string> }): Platform {
   const guessed = !d.manufacturer;
-  const vendor = d.manufacturer || d.labels?.[VENDOR_LABEL] || "";
+  const vendor = d.manufacturer || opLabel(d.labels, "vendor");
   if (!vendor) return { key: "unknown", vendor: "", os: "", label: "?", guessed: true };
   const V = vendor.toUpperCase();
   if (!guessed) {

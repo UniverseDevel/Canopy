@@ -63,6 +63,7 @@ func newUICmd(g *globals) *cobra.Command {
 	cmd.Flags().StringSliceVarP(&yangDirs, "yang", "y", nil, "load YANG models from these folders at start")
 	cmd.Flags().StringVar(&op.Kubeconfig, "kubeconfig", "", "kubeconfig for operator mode (default $KUBECONFIG or ~/.kube/config)")
 	cmd.Flags().StringVar(&op.Context, "kube-context", "", "kube context for operator mode (default: current)")
+	cmd.Flags().StringVar(&op.Group, "api-group", "", "network-operator API group for clusters whose settings name none (default: detected)")
 	cmd.Flags().StringSliceVar(&op.Jumps, "operator-jump", nil, "SSH jump host(s) to reach devices managed by the operator")
 	cmd.Flags().StringSliceVar(&op.IdentityFiles, "operator-identity", nil, "SSH key file(s) for --operator-jump")
 	cmd.Flags().StringVar(&op.OperatorRepo, "operator-repo", "", "network-operator checkout for QA fixtures (default $CANOPY_OPERATOR_REPO or ../network-operator)")

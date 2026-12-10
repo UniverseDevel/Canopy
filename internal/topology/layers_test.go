@@ -18,7 +18,7 @@ func obj(kind, name, dev string, spec, status map[string]any) k8s.Object {
 	if _, ok := status["conditions"]; !ok {
 		status["conditions"] = []any{cond("Ready", "True", "Ready")}
 	}
-	return k8s.Object{Group: k8s.Group, Kind: kind, Namespace: "lab", Name: name, Spec: spec, Status: status}
+	return k8s.Object{Group: k8s.DefaultGroup, Kind: kind, Namespace: "lab", Name: name, Spec: spec, Status: status}
 }
 
 func addr(o k8s.Object, a string) k8s.Object {
@@ -222,7 +222,7 @@ func TestBorderGateway(t *testing.T) {
 			Status: map[string]any{"conditions": []any{cond("Ready", "True", "Ready")}}},
 		obj("BGPPeer", "leaf02-dci", "leaf02", map[string]any{"address": "10.255.255.0", "asNumber": int64(65000)}, nil),
 	)
-	objs[len(objs)-3].Annotations = map[string]string{NeighborRawAnnotation: "dci-rtr01::ethernet-1/1"}
+	objs[len(objs)-3].Annotations = map[string]string{k8s.DefaultGroup + "/" + NeighborRawAnnotation: "dci-rtr01::ethernet-1/1"}
 	g := Build(objs, nil)
 	d := deviceOf(t, g, "lab/leaf02")
 	if d.Overlay == nil || d.Overlay.BGW == nil || d.Overlay.BGW.MultisiteID != 110 || len(d.Overlay.BGW.Interconnect) != 1 {
