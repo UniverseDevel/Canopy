@@ -73,7 +73,8 @@ for example `openssl rand -hex 16`); then the cookie stays valid across restarts
 plain address can be bookmarked. `canopy tui` is the same
 browsing in the terminal (for example over SSH on a jump host): schema tree, search,
 details, reads and the gNMIc command; press `/` to search, space to mark, `g` to read,
-`q` to quit.
+`q` to quit. `canopy mcp` serves the same data read-only to AI assistants over MCP:
+see [`docs/MCP.md`](docs/MCP.md).
 
 In the UI:
 
