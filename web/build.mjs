@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync } from "node:fs";
 const out = "../internal/web/dist";
 mkdirSync(`${out}/assets`, { recursive: true });
 copyFileSync("index.html", `${out}/index.html`);
+copyFileSync("logo.svg", `${out}/assets/logo.svg`); // favicon and the logo by the name
 
 const opts = {
   entryPoints: { app: "src/main.ts", style: "src/style.css" },

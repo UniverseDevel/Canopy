@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <title>Canopy</title>
+  <path d="M50 6C82 22 90 60 50 94C10 60 18 22 50 6Z" fill="#2f9e6e"/>
+  <path d="M50 20V86M50 40L34 30M50 40L66 30M50 58L30 48M50 58L70 48M50 74L38 66M50 74L62 66" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <g fill="#fff">
+    <circle cx="50" cy="20" r="4.5"/><circle cx="34" cy="30" r="4.5"/><circle cx="66" cy="30" r="4.5"/>
+    <circle cx="30" cy="48" r="4.5"/><circle cx="70" cy="48" r="4.5"/><circle cx="38" cy="66" r="4.5"/><circle cx="62" cy="66" r="4.5"/>
+  </g>
+</svg>

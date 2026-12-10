@@ -108,7 +108,7 @@ const clusterSection = h("div", { class: "ws-section" },
   clusterInfo, clusterTools, clusterList);
 // Full-height column on the far left, like vertical tabs.
 const devicePanel = h("aside", { class: "device-panel" },
-  h("div", { class: "brand-row" }, h("div", { class: "brand" }, "Canopy"), h("div", { class: "muted small", id: "build" }),
+  h("div", { class: "brand-row" }, h("div", { class: "brand" }, h("img", { class: "brand-logo", src: "/assets/logo.svg", alt: "" }), "Canopy"), h("div", { class: "muted small", id: "build" }),
     h("button", { class: "small icon help-index-btn", title: "Help: all topics", onclick: () => openHelpIndex() }, "?")),
   wsSwitch, devSection, clusterSection);
 const activeLabel = h("div", { class: "muted small active-label" }, "No device connected");
